@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import time
+from dataclasses import dataclass, field
 
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
@@ -25,8 +26,17 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_rbln.logger import init_logger
+from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp, RBLNKVCacheManager
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class RBLNSchedulerOutput(SchedulerOutput):
+    """SchedulerOutput extended with KV cache copy operations for sub-block
+    prefix caching."""
+
+    kv_cache_copy_ops: list[KVCacheCopyOp] = field(default_factory=list)
 
 
 def is_prefill(request: Request) -> bool:
@@ -58,6 +68,39 @@ def undo_uncomputed_block_caching(
 
 
 class RBLNScheduler(Scheduler):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+
+        # Replace the KV cache manager with a sub-block-aware one if
+        # sub-block prefix caching is configured.
+        from vllm_rbln import envs
+
+        sub_block_size = envs.VLLM_RBLN_SUB_BLOCK_SIZE
+        big_block_size = getattr(self.cache_config, "_rbln_big_block_size", 0)
+        if sub_block_size > 0 and big_block_size > sub_block_size:
+            if RBLNKVCacheManager.can_use_sub_block_caching(
+                self.kv_cache_config, big_block_size, sub_block_size
+            ):
+                logger.info(
+                    "Using RBLNKVCacheManager with big_block_size=%d, "
+                    "sub_block_size=%d (R=%d)",
+                    big_block_size,
+                    sub_block_size,
+                    big_block_size // sub_block_size,
+                )
+                self.kv_cache_manager = RBLNKVCacheManager(
+                    kv_cache_config=self.kv_cache_config,
+                    max_model_len=self.max_model_len,
+                    big_block_size=big_block_size,
+                    sub_block_size=sub_block_size,
+                    use_eagle=self.use_eagle,
+                    log_stats=self.log_stats,
+                    enable_kv_cache_events=self.enable_kv_cache_events,
+                    dcp_world_size=self.dcp_world_size,
+                    pcp_world_size=self.pcp_world_size,
+                    metrics_collector=self.kv_metrics_collector,
+                )
+
     def schedule(self) -> SchedulerOutput:
         # Copied from vllm.v1.core.sched.Scheduler.schedule: https://github.com/vllm-project/vllm/blob/v0.13.0/vllm/v1/core/sched/scheduler.py#L216-L757
         # The only differences are:
@@ -704,7 +747,7 @@ class RBLNScheduler(Scheduler):
         self.prev_step_scheduled_req_ids.clear()
         self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
 
-        scheduler_output = SchedulerOutput(
+        scheduler_output = RBLNSchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
             num_scheduled_tokens=num_scheduled_tokens,
@@ -720,6 +763,12 @@ class RBLNScheduler(Scheduler):
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
         )
+
+        # Drain pending copy ops from the KV cache manager.
+        if isinstance(self.kv_cache_manager, RBLNKVCacheManager):
+            scheduler_output.kv_cache_copy_ops = (
+                self.kv_cache_manager.drain_pending_copy_ops()
+            )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store

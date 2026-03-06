@@ -64,6 +64,10 @@ from vllm.v1.attention.backends.utils import (
     create_fast_prefill_custom_backend,
 )
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
+from vllm_rbln.v1.core.rbln_scheduler import RBLNSchedulerOutput
+
+if TYPE_CHECKING:
+    from vllm_rbln.v1.core.rbln_kv_cache_manager import KVCacheCopyOp
 
 # yapf conflicts with isort for this block
 # yapf: disable
@@ -283,6 +287,21 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         if "use_global_ctx" in inspect.signature(CompileContext).parameters:
             compile_ctx_args["use_global_ctx"] = True
         self.compile_context = CompileContext(**compile_ctx_args)
+        self.runtime_holder = []
+
+        # Sub-block prefix caching: the scheduler operates at sub_block_size
+        # granularity, but the kernel needs big_block_size.
+        self._rbln_big_block_size: int = getattr(
+            cache_config, "_rbln_big_block_size", 0
+        )
+        self._rbln_sub_block_size: int = (
+            cache_config.block_size if self._rbln_big_block_size > 0 else 0
+        )
+        self._rbln_R: int = (
+            self._rbln_big_block_size // self._rbln_sub_block_size
+            if self._rbln_sub_block_size > 0
+            else 0
+        )
 
         # Sampler
         self.use_rbln_sampler = envs.VLLM_RBLN_SAMPLER
@@ -651,6 +670,56 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
     def _sync_device(self) -> None:
         pass
 
+    def _sub_to_big_block_ids(
+        self, block_ids: tuple[list[int], ...]
+    ) -> tuple[list[int], ...]:
+        """Convert sub-block IDs to big-block IDs for the kernel block table.
+
+        Every R consecutive sub-block IDs that belong to the same big block
+        are collapsed into a single big-block ID.  Partial groups at the
+        tail (< R sub-blocks) also produce one big-block ID.
+        """
+        R = self._rbln_R
+        if R <= 0:
+            return block_ids
+        result: list[list[int]] = []
+        for group_ids in block_ids:
+            big_ids: list[int] = []
+            for i, sid in enumerate(group_ids):
+                big_id = sid // R
+                if i % R == 0:
+                    big_ids.append(big_id)
+                # else: same big block, skip (kernel block table has 1 entry
+                # per big block)
+            result.append(big_ids)
+        return tuple(result)
+
+    def _sub_to_big_new_block_ids(
+        self, new_block_ids: tuple[list[int], ...], req_state
+    ) -> tuple[list[int], ...]:
+        """Convert new (incremental) sub-block IDs to big-block IDs.
+
+        Only emits a big-block ID when the new sub-blocks complete a new
+        big block that wasn't already in the kernel block table.
+        """
+        R = self._rbln_R
+        if R <= 0:
+            return new_block_ids
+        result: list[list[int]] = []
+        for gid, new_ids in enumerate(new_block_ids):
+            # Total sub-blocks for this group AFTER appending new_ids.
+            existing = req_state.block_ids[gid]
+            prev_total = len(existing) - len(new_ids)  # sub-blocks before
+            big_ids: list[int] = []
+            for i, sid in enumerate(new_ids):
+                sub_idx = prev_total + i  # index in the full sub-block list
+                big_id = sid // R
+                if sub_idx % R == 0:
+                    # First sub-block of a new big block → emit
+                    big_ids.append(big_id)
+            result.append(big_ids)
+        return tuple(result)
+
     def _update_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update the cached states and the persistent batch with the scheduler
         output.
@@ -797,7 +866,14 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             # Update the persistent batch.
             self.input_batch.num_computed_tokens_cpu[req_index] = num_computed_tokens
             if new_block_ids is not None:
-                self.input_batch.block_table.append_row(new_block_ids, req_index)
+                # Sub-block caching: convert sub-block IDs to big-block IDs
+                # for the kernel block table.
+                kernel_block_ids = (
+                    self._sub_to_big_new_block_ids(new_block_ids, req_state)
+                    if self._rbln_R > 0
+                    else new_block_ids
+                )
+                self.input_batch.block_table.append_row(kernel_block_ids, req_index)
 
             # For the last rank, we don't need to update the token_ids_cpu
             # because the sampled tokens are already cached.
@@ -836,7 +912,15 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         # Add the new or resumed requests to the persistent batch.
         # The smaller empty indices are filled first.
         for request in reqs_to_add:
-            self.input_batch.add_request(request)
+            if self._rbln_R > 0:
+                # Temporarily swap block_ids to big-block IDs for the kernel
+                # block table, then restore sub-block IDs.
+                sub_block_ids = request.block_ids
+                request.block_ids = self._sub_to_big_block_ids(sub_block_ids)
+                self.input_batch.add_request(request)
+                request.block_ids = sub_block_ids
+            else:
+                self.input_batch.add_request(request)
 
         # Condense the batched states if there are gaps left by removed requests
         self.input_batch.condense()
@@ -1352,6 +1436,7 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             "process_group_dict": process_group_dict,
             "guard_filter_fn": torch.compiler.keep_tensor_guards_unsafe,
             "mode": "strict",
+            "_runtime_holder": self.runtime_holder,
         }
         if not envs.VLLM_DISABLE_COMPILE_CACHE:
             logger.info(
@@ -2010,7 +2095,13 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         # Add the new or resumed requests to the persistent batch.
         # The smaller empty indices are filled first.
         for request in reqs_to_add:
-            input_batch.add_request(request)
+            if self._rbln_R > 0:
+                sub_block_ids = request.block_ids
+                request.block_ids = self._sub_to_big_block_ids(sub_block_ids)
+                input_batch.add_request(request)
+                request.block_ids = sub_block_ids
+            else:
+                input_batch.add_request(request)
 
         # Refresh batch metadata with any pending updates.
         input_batch.refresh_metadata()
@@ -2489,6 +2580,26 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             invalid_req_indices,
         )
 
+    def _process_kv_cache_copy_ops(
+        self,
+        copy_ops: "list[KVCacheCopyOp]",
+    ) -> None:
+        """Execute KV cache copy operations via the RBLN runtime.
+
+        Each op copies ``num_tokens`` of KV data from the start of the
+        source big block to the start of the destination big block,
+        across all layers.
+        """
+        runtime = self.runtime_holder[0]
+        for op in copy_ops:
+            # for kv_cache in self.kv_caches:
+            #     kv_cache[:, op.dst_block_id, :, :, : op.num_tokens, :] = kv_cache[
+            #         :, op.src_block_id, :, :, : op.num_tokens, :
+            #     ]
+            runtime._copy_kv_cache(
+                op.src_big_block_id, op.dst_big_block_id, op.num_tokens
+            )
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -2504,6 +2615,15 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         with record_function_or_nullcontext("Preprocess"):
             self._update_states(scheduler_output)
+
+            # Process sub-block KV cache copy operations before the forward
+            # pass so that partially cached blocks are populated.
+            if (
+                isinstance(scheduler_output, RBLNSchedulerOutput)
+                and scheduler_output.kv_cache_copy_ops
+            ):
+                self._process_kv_cache_copy_ops(scheduler_output.kv_cache_copy_ops)
+
             if not num_scheduled_tokens:
                 if not has_kv_transfer_group():
                     # Return empty ModelRunnerOutput if there's no work to do.
@@ -3650,6 +3770,20 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             if not isinstance(kv_cache_group.kv_cache_spec, EncoderOnlyAttentionSpec)
         ]
 
+        # Sub-block caching: the BlockTable must use big_block_size for both
+        # block_size and kernel_block_size, since the kernel operates on big
+        # blocks.  The sub-block→big-block ID conversion is handled in
+        # _update_states / _sub_to_big_block_ids.
+        if self._rbln_big_block_size > 0:
+            block_sizes = [
+                self._rbln_big_block_size
+                if isinstance(
+                    kv_cache_config.kv_cache_groups[i].kv_cache_spec, AttentionSpec
+                )
+                else block_sizes[i]
+                for i in range(len(block_sizes))
+            ]
+
         if block_sizes != [self.cache_config.block_size] or kernel_block_sizes != [
             self.cache_config.block_size
         ]:
@@ -3764,6 +3898,17 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                 raise NotImplementedError(
                     f"unknown kv cache spec {kv_cache_group.kv_cache_spec}"
                 )
+        # Sub-block caching: override kernel block sizes to big_block_size.
+        # The kernel operates at big-block granularity.
+        if self._rbln_big_block_size > 0:
+            kernel_block_sizes = [
+                self._rbln_big_block_size
+                if isinstance(
+                    kv_cache_config.kv_cache_groups[i].kv_cache_spec, AttentionSpec
+                )
+                else kernel_block_sizes[i]
+                for i in range(len(kernel_block_sizes))
+            ]
         return kernel_block_sizes
 
     def _reshape_kv_cache_tensors(
@@ -3801,10 +3946,18 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                 num_blocks = raw_tensor.numel() // kv_cache_spec.page_size_bytes
                 if isinstance(kv_cache_spec, AttentionSpec):
                     has_attn = True
-                    num_blocks_per_kv_block = (
-                        kv_cache_spec.block_size // kernel_block_size
-                    )
-                    kernel_num_blocks = num_blocks * num_blocks_per_kv_block
+                    if (
+                        self._rbln_R > 0
+                        and kernel_block_size == self._rbln_big_block_size
+                    ):
+                        # Sub-block caching: num_blocks is N*R sub-blocks.
+                        # Reshape into N big blocks for the kernel.
+                        kernel_num_blocks = num_blocks // self._rbln_R
+                    else:
+                        num_blocks_per_kv_block = (
+                            kv_cache_spec.block_size // kernel_block_size
+                        )
+                        kernel_num_blocks = num_blocks * num_blocks_per_kv_block
 
                     kv_cache_shape = attn_backend.get_kv_cache_shape(
                         kernel_num_blocks,
@@ -3924,8 +4077,8 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             num_attn_module,
         )
         if not self.model_config.enforce_eager and envs.VLLM_RBLN_COMPILE_MODEL:
-            for kv_cache in self.kv_caches:
-                self.compile_context.mark_static_address(kv_cache)
+            for i, kv_cache in enumerate(self.kv_caches):
+                self.compile_context.mark_static_address(kv_cache, f"kv_cache_{i}")
 
         return kv_caches
 

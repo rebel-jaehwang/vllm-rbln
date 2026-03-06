@@ -286,6 +286,31 @@ class RblnPlatform(Platform):
                 )
                 model_config.disable_cascade_attn = True
 
+            # Sub-block prefix caching: expose sub-blocks as the cache
+            # manager's block_size so the entire vLLM pipeline operates at
+            # sub-block granularity.  Store the original big_block_size for
+            # the scheduler/manager to use.
+            sub_block_size = envs.VLLM_RBLN_SUB_BLOCK_SIZE
+            cache_config = vllm_config.cache_config
+            if sub_block_size > 0 and cache_config.block_size > sub_block_size:
+                big_block_size = cache_config.block_size
+                if big_block_size % sub_block_size != 0:
+                    raise ValueError(
+                        f"big_block_size ({big_block_size}) must be a multiple "
+                        f"of VLLM_RBLN_SUB_BLOCK_SIZE ({sub_block_size})"
+                    )
+                cache_config.block_size = sub_block_size
+                # Stash the original big_block_size for the scheduler.
+                cache_config._rbln_big_block_size = big_block_size  # type: ignore[attr-defined]
+                # Sub-block caching requires prefix caching.
+                if not cache_config.enable_prefix_caching:
+                    logger.info(
+                        "Enabling prefix caching (required for sub-block "
+                        "caching with VLLM_RBLN_SUB_BLOCK_SIZE=%d)",
+                        sub_block_size,
+                    )
+                    cache_config.enable_prefix_caching = True
+
     @classmethod
     def get_attn_backend_cls(
         cls,
