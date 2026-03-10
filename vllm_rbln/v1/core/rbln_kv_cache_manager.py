@@ -154,23 +154,14 @@ class BigBlockPool:
 
     def _allocate_big_block(self) -> list[KVCacheBlock]:
         """Find a free big block and pop all R sub-blocks."""
-        # Fast path: try big blocks from the deque.
         while self._free_big_blocks:
             big_id = self._free_big_blocks.popleft()
             self._free_big_block_set.discard(big_id)
             if self._is_big_block_free(big_id):
                 return self._pop_big_block(big_id)
 
-        # TODO: wtf is this.
-        # Slow path: scan all big blocks.
-        for big_id in range(1, self.N):
-            if self._is_big_block_free(big_id):
-                self._free_big_block_set.discard(big_id)
-                return self._pop_big_block(big_id)
-
         # NOTE: We must use exception because this is called by upstream
         # allocate_slots and there's no way to return an error code.
-        # TODO: Make a more specific exception type for this case.
         raise RuntimeError("No free big blocks available for allocation")
 
     def _is_big_block_free(self, big_id: int) -> bool:
@@ -408,10 +399,9 @@ class RBLNKVCacheManager(KVCacheManager):
             if len(blk_list) < tail_count:
                 # Shouldn't happen, but guard against it.
                 # Release any refs already acquired.
-                for pg in per_group:
-                    pg.src_ref_block.ref_cnt -= 1
-                    if pg.src_ref_block.ref_cnt == 0:
-                        self.block_pool.free_block_queue.append(pg.src_ref_block)
+                self.block_pool.free_blocks(
+                    [pg.src_ref_block for pg in per_group]
+                )
                 return computed_blocks, num_computed_tokens
 
             src_block = blk_list[-tail_count]
@@ -424,7 +414,9 @@ class RBLNKVCacheManager(KVCacheManager):
                 f"within big block {src_big_block_id} (R={self.R})"
             )
 
-            # Hold a ref on the source block to prevent eviction.
+            # Hold a temporary ref on the source block to prevent eviction.
+            # Released via _release_partial_ref → block_pool.free_blocks,
+            # which keeps BigBlockPool's free deque in sync.
             if src_block.ref_cnt == 0:
                 self.block_pool.free_block_queue.remove(src_block)
             src_block.ref_cnt += 1
@@ -542,16 +534,11 @@ class RBLNKVCacheManager(KVCacheManager):
         ops = self.pending_copy_ops
         self.pending_copy_ops = []
         # Release source refs held since get_computed_blocks.
-        # The refs are on the _pending_partial's src_ref_block, but by the
-        # time we drain, the partial has been consumed.  The ref is still
-        # held on the block though (we incremented ref_cnt in
-        # get_computed_blocks and haven't decremented).  We use the copy op's
-        # src_big_block_id to find the block and release the ref.
-        for op in ops:
-            src_block = self.block_pool.blocks[op.src_big_block_id * self.R]
-            src_block.ref_cnt -= 1
-            if src_block.ref_cnt == 0:
-                self.block_pool.free_block_queue.append(src_block)
+        src_blocks = [
+            self.block_pool.blocks[op.src_big_block_id * self.R] for op in ops
+        ]
+        if src_blocks:
+            self.block_pool.free_blocks(src_blocks)
         return ops
 
     def free(self, request: Request) -> None:
@@ -564,11 +551,12 @@ class RBLNKVCacheManager(KVCacheManager):
             self.big_block_pool._req_reserves.clear()
             self._release_and_clear_pending_partial()
             # Release source refs held by pending copy ops before clearing.
-            for op in self.pending_copy_ops:
-                src_block = self.block_pool.blocks[op.src_big_block_id * self.R]
-                src_block.ref_cnt -= 1
-                if src_block.ref_cnt == 0:
-                    self.block_pool.free_block_queue.append(src_block)
+            src_blocks = [
+                self.block_pool.blocks[op.src_big_block_id * self.R]
+                for op in self.pending_copy_ops
+            ]
+            if src_blocks:
+                self.block_pool.free_blocks(src_blocks)
             self.pending_copy_ops.clear()
         return result
 
@@ -651,11 +639,9 @@ class RBLNKVCacheManager(KVCacheManager):
 
     def _release_partial_ref(self, partial: _PendingPartialMatch) -> None:
         """Release the source block refs held by a pending partial."""
-        for pg in partial.per_group:
-            blk = pg.src_ref_block
-            blk.ref_cnt -= 1
-            if blk.ref_cnt == 0:
-                self.block_pool.free_block_queue.append(blk)
+        blocks = [pg.src_ref_block for pg in partial.per_group]
+        if blocks:
+            self.block_pool.free_blocks(blocks)
 
     def _release_and_clear_pending_partial(self) -> None:
         if self._pending_partial is not None:

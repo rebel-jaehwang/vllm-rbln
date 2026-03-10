@@ -144,15 +144,6 @@ This makes the upstream see `N×R` sub-blocks of `sub_block_size` tokens.
   pass, iterates over `scheduler_output.kv_cache_copy_ops` and calls
   `runtime._copy_kv_cache(src, dst, num_tokens)` for each.
 
-- **Runtime holder**: `self.runtime_holder` list is populated during
-  `torch.compile` via the `_runtime_holder` compile option.
-  `self.runtime_holder[0]` provides access to the RBLN runtime at
-  inference time.
-
-- **`mark_static_address`**: now passes a `name` parameter
-  (`f"kv_cache_{i}"`) so the runtime can identify KV cache tensors for the
-  copy API.
-
 ## Partial Big-Block Cache Hit: Detailed Flow
 
 When a new request partially matches a cached big block (e.g. 3 of 8
