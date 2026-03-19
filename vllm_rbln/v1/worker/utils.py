@@ -29,6 +29,42 @@ logger = init_logger(__name__)
 
 
 # NOTE: This function comes from optimum-rbln. Keep in sync.
+def get_available_dram(npu: str | None = None) -> int:
+    """
+    Get the available DRAM size of the specified NPU.
+
+    Args:
+        npu : Optional[str], default=None
+            The NPU to get the available DRAM size.
+            If None, the function will attempt to retrieve through `ensure_valid_npu()`
+
+    Returns:
+        int
+            The available DRAM size in bytes.
+    """
+    if npu is None:
+        import rebel
+
+        if not rebel.npu_is_available(0):
+            raise RuntimeError("No NPU is available to get available DRAM size.")
+
+        npu = rebel.get_npu_name(0)
+        assert npu is not None
+
+    if npu.startswith("RBLN-CR"):
+        # TODO(jongho): Assuming 4 chiplets.
+        DRAM_NBYTES = 144 * 2**30
+        SYS_DRAM_NBYTES = 4 * 2**30
+    elif npu.startswith("RBLN-CA"):
+        DRAM_NBYTES = 16 * 2**30
+        SYS_DRAM_NBYTES = 288 * 2**20
+    else:
+        raise ValueError(f"Unknown npu name: {npu}")
+
+    return DRAM_NBYTES - SYS_DRAM_NBYTES
+
+
+# NOTE: This function comes from optimum-rbln. Keep in sync.
 def estimate_available_memory(
     model_config: ModelConfig,
     parallel_config: ParallelConfig,
@@ -80,8 +116,6 @@ def estimate_available_memory(
     hidden_size = model_config.get_hidden_size()
     num_key_value_heads = model_config.get_num_kv_heads(parallel_config)
     tp_size = parallel_config.tensor_parallel_size
-
-    # TODO(jongho): Update if target npu is REBEL.
 
     device_name = current_platform.get_device_name().lower()
     assert "rbln" in device_name
