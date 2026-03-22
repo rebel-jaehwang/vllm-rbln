@@ -20,7 +20,7 @@ See docs/sub_block_prefix_caching.md for design overview and rationale.
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -156,10 +156,13 @@ class BigBlockPool:
       (used by ``evict_blocks`` from the KV connector path).
     """
 
-    def __init__(self, block_pool: BlockPool, sub_blocks_per_big_block: int) -> None:
+    def __init__(
+        self, block_pool: BlockPool, sub_blocks_per_big_block: int, num_groups: int
+    ) -> None:
         self.pool = block_pool
         self.R = sub_blocks_per_big_block
         self.N = block_pool.num_gpu_blocks // self.R
+        self.num_groups = num_groups
 
         # -- Handle null block (block 0) ------------------------------------
         # Block 0 is the pool's null block.  Big block 0 (sub-blocks 0..R-1)
@@ -184,9 +187,10 @@ class BigBlockPool:
             self._big_block_nodes[big_id] = node
             self._free_list.append(node)
 
-        # (request id, group id) ↦ list of reserved sub-blocks
-        self._req_reserves: dict[tuple[str, int], list[KVCacheBlock]] = defaultdict(
-            list
+        # request_id ↦ per-group reserve deques
+        num_groups_ = num_groups
+        self._req_reserves: dict[str, tuple[deque[KVCacheBlock], ...]] = defaultdict(
+            lambda: tuple(deque() for _ in range(num_groups_))
         )
 
         # Save unhooked evict for use in _pop_big_block.
@@ -200,21 +204,21 @@ class BigBlockPool:
     # -- allocation ---------------------------------------------------------
 
     def allocate_for_request(
-        self, num_blocks: int, reserve_key: tuple[str, int]
+        self, num_blocks: int, request_id: str, group_id: int
     ) -> list[KVCacheBlock]:
-        """Return *num_blocks* sub-blocks for *reserve_key*.
+        """Return *num_blocks* sub-blocks for *request_id* / *group_id*.
 
         Serves from the per-request reserve first.  When the reserve is
         exhausted, allocates a whole big block (R sub-blocks), returns one,
         and puts the rest in the reserve.
         """
         result: list[KVCacheBlock] = []
-        reserve = self._req_reserves[reserve_key]
+        reserve = self._req_reserves[request_id][group_id]
 
         try:
             while len(result) < num_blocks:
                 if reserve:
-                    blk = reserve.pop(0)
+                    blk = reserve.popleft()
                 else:
                     big_subs = self._allocate_big_block()
                     blk = big_subs[0]
@@ -227,7 +231,7 @@ class BigBlockPool:
             # they aren't leaked.  Prepend to preserve offset order.
             for blk in result:
                 blk.ref_cnt = 0
-            reserve[:0] = result
+            reserve.extendleft(reversed(result))
             raise
 
         return result
@@ -266,17 +270,22 @@ class BigBlockPool:
         are re-added to the upstream free queue directly (no ``ref_cnt``
         decrement), and the big-block free list is updated if applicable.
         """
+        groups = self._req_reserves.pop(request_id, None)
+        if groups is None:
+            return
         to_free: list[KVCacheBlock] = []
-        keys_to_remove = [k for k in self._req_reserves if k[0] == request_id]
-        for k in keys_to_remove:
-            to_free.extend(self._req_reserves.pop(k))
+        for group_reserve in groups:
+            to_free.extend(group_reserve)
         if not to_free:
             return
         self.pool.free_block_queue.append_n(to_free)
         self._check_big_blocks_free(to_free)
 
     def get_num_reserved(self, request_id: str) -> int:
-        return sum(len(v) for k, v in self._req_reserves.items() if k[0] == request_id)
+        groups = self._req_reserves.get(request_id)
+        if groups is None:
+            return 0
+        return sum(len(d) for d in groups)
 
     # -- hooks --------------------------------------------------------------
 
@@ -452,7 +461,8 @@ class RBLNKVCacheManager(KVCacheManager):
         self.R = big_block_size // sub_block_size
 
         # Wrap the upstream block pool.
-        self.big_block_pool = BigBlockPool(self.block_pool, self.R)
+        num_groups = len(self.coordinator.single_type_managers)
+        self.big_block_pool = BigBlockPool(self.block_pool, self.R, num_groups)
 
         # Patch each SingleTypeKVCacheManager's allocate_new_blocks to use
         # big-block-aware allocation.
@@ -479,8 +489,7 @@ class RBLNKVCacheManager(KVCacheManager):
             num_new = num_required - len(req_blocks)
             if num_new <= 0:
                 return []
-            reserve_key = (request_id, group_id)
-            new_blocks = big_pool.allocate_for_request(num_new, reserve_key)
+            new_blocks = big_pool.allocate_for_request(num_new, request_id, group_id)
             req_blocks.extend(new_blocks)
             return new_blocks
 
@@ -700,9 +709,8 @@ class RBLNKVCacheManager(KVCacheManager):
             for group_id, blk_list in enumerate(new_computed_blocks.blocks):
                 assert isinstance(blk_list, list)
                 saved_tails.append(list(blk_list[-tail_count:]))
-                reserve_key = (request_id, group_id)
                 z_blocks = self.big_block_pool.allocate_for_request(
-                    tail_count, reserve_key
+                    tail_count, request_id, group_id
                 )
                 del blk_list[-tail_count:]
                 blk_list.extend(z_blocks)

@@ -72,11 +72,11 @@ The attention kernel sees only big-block IDs.
 
 TODO: the key data structure that
 
-* Per-request reserves:
+* Per-request reserves (`_req_reserves`: `request_id` ↦ per-group deques):
   When a big block is allocated, only the requested sub-blocks are returned;
-  the remaining sub-blocks go into a reserve list.
-  Subsequent allocations for the same request draw from the reserve first,
-  so that TODO.
+  the remaining sub-blocks go into a per-group reserve deque.
+  Subsequent allocations for the same request and group draw from the
+  reserve first, so that TODO.
 * Free big-block tracking (LRU):
   A doubly-linked list (`_FreeBigBlockList`) of free big blocks in LRU order.
   Head = LRU (evict first), tail = MRU (evict last).
@@ -230,10 +230,9 @@ request completes         → ref_cnt = 0  (block returned to free queue)
 
 All the above mechanics apply per group:
 * Reservation:
-  `BigBlockPool` uses `(request_id, group_id)` tuples as the reserve key.
-  Each group fills its own big blocks sequentially,
+  `BigBlockPool._req_reserves` maps `request_id` to a tuple of per-group
+  deques.  Each group fills its own big blocks sequentially,
   ensuring sub-block contiguity within each group.
-    * TODO: hmm
 * Source protection:
   `get_computed_blocks` holds a ref on each group's source block (`_PerGroupSource`).
   All refs are released together in `drain_pending_copy_ops`

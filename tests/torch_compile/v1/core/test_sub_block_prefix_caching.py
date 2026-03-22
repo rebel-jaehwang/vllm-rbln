@@ -114,9 +114,9 @@ class TestBigBlockPool:
     def test_basic_allocation(self):
         """Allocate a single sub-block for a request."""
         pool = _make_block_pool(num_big_blocks=4)
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
-        blocks = bbpool.allocate_for_request(1, ("req-0", 0))
+        blocks = bbpool.allocate_for_request(1, "req-0", 0)
         assert len(blocks) == 1
         # Should come from big block 1 (block 0 is null).
         assert blocks[0].block_id // R == 1
@@ -125,9 +125,9 @@ class TestBigBlockPool:
     def test_contiguous_allocation(self):
         """Multiple sub-blocks for same request come from same big block."""
         pool = _make_block_pool(num_big_blocks=4)
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
-        blocks = bbpool.allocate_for_request(R, ("req-0", 0))
+        blocks = bbpool.allocate_for_request(R, "req-0", 0)
         assert len(blocks) == R
         big_ids = {b.block_id // R for b in blocks}
         assert len(big_ids) == 1, "All sub-blocks should be from one big block"
@@ -135,10 +135,10 @@ class TestBigBlockPool:
     def test_multi_request_isolation(self):
         """Different requests get different big blocks."""
         pool = _make_block_pool(num_big_blocks=4)
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
-        b0 = bbpool.allocate_for_request(1, ("req-0", 0))
-        b1 = bbpool.allocate_for_request(1, ("req-1", 0))
+        b0 = bbpool.allocate_for_request(1, "req-0", 0)
+        b1 = bbpool.allocate_for_request(1, "req-1", 0)
 
         big0 = b0[0].block_id // R
         big1 = b1[0].block_id // R
@@ -147,10 +147,10 @@ class TestBigBlockPool:
     def test_reserve_serves_from_same_big_block(self):
         """Sequential single-block allocations for same request use reserves."""
         pool = _make_block_pool(num_big_blocks=4)
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
-        first = bbpool.allocate_for_request(1, ("req-0", 0))
-        second = bbpool.allocate_for_request(1, ("req-0", 0))
+        first = bbpool.allocate_for_request(1, "req-0", 0)
+        second = bbpool.allocate_for_request(1, "req-0", 0)
 
         big0 = first[0].block_id // R
         big1 = second[0].block_id // R
@@ -160,54 +160,54 @@ class TestBigBlockPool:
     def test_new_big_block_after_reserve_exhausted(self):
         """After R allocations, next allocation gets a new big block."""
         pool = _make_block_pool(num_big_blocks=4)
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
         # Fill one big block.
         for _ in range(R):
-            bbpool.allocate_for_request(1, ("req-0", 0))
+            bbpool.allocate_for_request(1, "req-0", 0)
 
         # Next allocation should come from a different big block.
-        extra = bbpool.allocate_for_request(1, ("req-0", 0))
+        extra = bbpool.allocate_for_request(1, "req-0", 0)
         big_id = extra[0].block_id // R
         assert big_id != 1, "Should have moved to a new big block"
 
     def test_free_returns_big_block(self):
         """Freeing all sub-blocks of a big block makes it available again."""
         pool = _make_block_pool(num_big_blocks=2)  # only 1 usable big block
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
-        blocks = bbpool.allocate_for_request(R, ("req-0", 0))
+        blocks = bbpool.allocate_for_request(R, "req-0", 0)
         # Free them all.
         pool.free_blocks(blocks)
 
         # Should be able to allocate again.
-        blocks2 = bbpool.allocate_for_request(1, ("req-1", 0))
+        blocks2 = bbpool.allocate_for_request(1, "req-1", 0)
         assert len(blocks2) == 1
 
     def test_null_block_unavailable(self):
         """Big block 0 (null block) is never allocated."""
         pool = _make_block_pool(num_big_blocks=2)
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
-        blocks = bbpool.allocate_for_request(R, ("req-0", 0))
+        blocks = bbpool.allocate_for_request(R, "req-0", 0)
         for b in blocks:
             assert b.block_id // R != 0, "Big block 0 should never be allocated"
 
     def test_exhaustion_raises(self):
         """Allocating more big blocks than available raises BigBlockExhaustedError."""
         pool = _make_block_pool(num_big_blocks=2)  # 1 usable
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
-        bbpool.allocate_for_request(R, ("req-0", 0))  # fills the only usable one
+        bbpool.allocate_for_request(R, "req-0", 0)  # fills the only usable one
         with pytest.raises(BigBlockExhaustedError):
-            bbpool.allocate_for_request(1, ("req-1", 0))
+            bbpool.allocate_for_request(1, "req-1", 0)
 
     def test_free_request_reserves(self):
         """Freeing reserves releases unused sub-blocks."""
         pool = _make_block_pool(num_big_blocks=3)
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
-        bbpool.allocate_for_request(1, ("req-0", 0))
+        bbpool.allocate_for_request(1, "req-0", 0)
         assert bbpool.get_num_reserved("req-0") == R - 1
 
         bbpool.free_request_reserves("req-0")
@@ -216,9 +216,9 @@ class TestBigBlockPool:
     def test_eviction_hook_evicts_siblings(self):
         """Evicting one sub-block's hash evicts all siblings' hashes."""
         pool = _make_block_pool(num_big_blocks=4)
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
-        blocks = bbpool.allocate_for_request(R, ("req-0", 0))
+        blocks = bbpool.allocate_for_request(R, "req-0", 0)
 
         # Simulate caching: assign hashes to sub-blocks.
         for i, blk in enumerate(blocks):
@@ -236,12 +236,12 @@ class TestBigBlockPool:
     def test_lru_order_basic(self):
         """Big blocks freed earlier are allocated first (LRU eviction)."""
         pool = _make_block_pool(num_big_blocks=4)  # big blocks 1, 2, 3
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
         # Allocate all 3 usable big blocks.
-        b1 = bbpool.allocate_for_request(R, ("req-a", 0))
-        b2 = bbpool.allocate_for_request(R, ("req-b", 0))
-        b3 = bbpool.allocate_for_request(R, ("req-c", 0))
+        b1 = bbpool.allocate_for_request(R, "req-a", 0)
+        b2 = bbpool.allocate_for_request(R, "req-b", 0)
+        b3 = bbpool.allocate_for_request(R, "req-c", 0)
         big1 = b1[0].block_id // R
         big2 = b2[0].block_id // R
         big3 = b3[0].block_id // R
@@ -252,9 +252,9 @@ class TestBigBlockPool:
         pool.free_blocks(b1)
 
         # Reallocate: should get b2's big block first (freed earliest = LRU).
-        r1 = bbpool.allocate_for_request(R, ("req-d", 0))
-        r2 = bbpool.allocate_for_request(R, ("req-e", 0))
-        r3 = bbpool.allocate_for_request(R, ("req-f", 0))
+        r1 = bbpool.allocate_for_request(R, "req-d", 0)
+        r2 = bbpool.allocate_for_request(R, "req-e", 0)
+        r3 = bbpool.allocate_for_request(R, "req-f", 0)
         assert r1[0].block_id // R == big2, (
             "LRU big block (freed first) should be allocated first"
         )
@@ -266,12 +266,12 @@ class TestBigBlockPool:
     def test_lru_order_touch_refreshes(self):
         """A big block that is touched (cache hit) gets refreshed in LRU order."""
         pool = _make_block_pool(num_big_blocks=4)  # big blocks 1, 2, 3
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
         # Allocate and free all 3 big blocks.
-        b1 = bbpool.allocate_for_request(R, ("req-a", 0))
-        b2 = bbpool.allocate_for_request(R, ("req-b", 0))
-        b3 = bbpool.allocate_for_request(R, ("req-c", 0))
+        b1 = bbpool.allocate_for_request(R, "req-a", 0)
+        b2 = bbpool.allocate_for_request(R, "req-b", 0)
+        b3 = bbpool.allocate_for_request(R, "req-c", 0)
         big1 = b1[0].block_id // R
         big2 = b2[0].block_id // R
         big3 = b3[0].block_id // R
@@ -287,9 +287,9 @@ class TestBigBlockPool:
         pool.free_blocks(b1)
         # LRU order now: big2 → big3 → big1
 
-        r1 = bbpool.allocate_for_request(R, ("req-d", 0))
-        r2 = bbpool.allocate_for_request(R, ("req-e", 0))
-        r3 = bbpool.allocate_for_request(R, ("req-f", 0))
+        r1 = bbpool.allocate_for_request(R, "req-d", 0)
+        r2 = bbpool.allocate_for_request(R, "req-e", 0)
+        r3 = bbpool.allocate_for_request(R, "req-f", 0)
         assert r1[0].block_id // R == big2, "big2 is LRU (never touched)"
         assert r2[0].block_id // R == big3
         assert r3[0].block_id // R == big1, "big1 was touched → now MRU"
@@ -297,10 +297,10 @@ class TestBigBlockPool:
     def test_lru_stale_entries_skipped(self):
         """Big blocks that become non-free (stale in deque) are skipped."""
         pool = _make_block_pool(num_big_blocks=4)  # big blocks 1, 2, 3
-        bbpool = BigBlockPool(pool, R)
+        bbpool = BigBlockPool(pool, R, num_groups=1)
 
         # Allocate big block 1, free it → enters _free_big_blocks.
-        b1 = bbpool.allocate_for_request(R, ("req-a", 0))
+        b1 = bbpool.allocate_for_request(R, "req-a", 0)
         # big1 = b1[0].block_id // R
         pool.free_blocks(b1)
 
@@ -309,17 +309,17 @@ class TestBigBlockPool:
         pool.touch(([b1[0]],))
 
         # Allocate big block 2 and 3, free them.
-        b2 = bbpool.allocate_for_request(R, ("req-b", 0))
-        b3 = bbpool.allocate_for_request(R, ("req-c", 0))
+        b2 = bbpool.allocate_for_request(R, "req-b", 0)
+        b3 = bbpool.allocate_for_request(R, "req-c", 0)
         big2 = b2[0].block_id // R
         big3 = b3[0].block_id // R
         pool.free_blocks(b2)
         pool.free_blocks(b3)
 
         # Now allocate: big1 is stale (not fully free), should be skipped.
-        r1 = bbpool.allocate_for_request(R, ("req-d", 0))
+        r1 = bbpool.allocate_for_request(R, "req-d", 0)
         assert r1[0].block_id // R == big2, "Stale big1 should be skipped"
-        r2 = bbpool.allocate_for_request(R, ("req-e", 0))
+        r2 = bbpool.allocate_for_request(R, "req-e", 0)
         assert r2[0].block_id // R == big3
 
 
