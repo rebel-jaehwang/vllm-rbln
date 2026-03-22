@@ -301,6 +301,7 @@ class RblnPlatform(Platform):
                     )
                 cache_config.block_size = sub_block_size
                 # Stash the original big_block_size for the scheduler.
+                # TODO: hmm
                 cache_config._rbln_big_block_size = big_block_size  # type: ignore[attr-defined]
                 # Sub-block caching requires prefix caching.
                 if not cache_config.enable_prefix_caching:

@@ -35,7 +35,11 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 
-from vllm_rbln.v1.core.rbln_kv_cache_manager import BigBlockPool, RBLNKVCacheManager
+from vllm_rbln.v1.core.rbln_kv_cache_manager import (
+    BigBlockExhaustedError,
+    BigBlockPool,
+    RBLNKVCacheManager,
+)
 
 from .utils import create_requests, create_runner_output, create_scheduler
 
@@ -112,7 +116,7 @@ class TestBigBlockPool:
         pool = _make_block_pool(num_big_blocks=4)
         bbpool = BigBlockPool(pool, R)
 
-        blocks = bbpool.allocate_for_request(1, "req-0")
+        blocks = bbpool.allocate_for_request(1, ("req-0", 0))
         assert len(blocks) == 1
         # Should come from big block 1 (block 0 is null).
         assert blocks[0].block_id // R == 1
@@ -123,7 +127,7 @@ class TestBigBlockPool:
         pool = _make_block_pool(num_big_blocks=4)
         bbpool = BigBlockPool(pool, R)
 
-        blocks = bbpool.allocate_for_request(R, "req-0")
+        blocks = bbpool.allocate_for_request(R, ("req-0", 0))
         assert len(blocks) == R
         big_ids = {b.block_id // R for b in blocks}
         assert len(big_ids) == 1, "All sub-blocks should be from one big block"
@@ -133,8 +137,8 @@ class TestBigBlockPool:
         pool = _make_block_pool(num_big_blocks=4)
         bbpool = BigBlockPool(pool, R)
 
-        b0 = bbpool.allocate_for_request(1, "req-0")
-        b1 = bbpool.allocate_for_request(1, "req-1")
+        b0 = bbpool.allocate_for_request(1, ("req-0", 0))
+        b1 = bbpool.allocate_for_request(1, ("req-1", 0))
 
         big0 = b0[0].block_id // R
         big1 = b1[0].block_id // R
@@ -145,8 +149,8 @@ class TestBigBlockPool:
         pool = _make_block_pool(num_big_blocks=4)
         bbpool = BigBlockPool(pool, R)
 
-        first = bbpool.allocate_for_request(1, "req-0")
-        second = bbpool.allocate_for_request(1, "req-0")
+        first = bbpool.allocate_for_request(1, ("req-0", 0))
+        second = bbpool.allocate_for_request(1, ("req-0", 0))
 
         big0 = first[0].block_id // R
         big1 = second[0].block_id // R
@@ -160,10 +164,10 @@ class TestBigBlockPool:
 
         # Fill one big block.
         for _ in range(R):
-            bbpool.allocate_for_request(1, "req-0")
+            bbpool.allocate_for_request(1, ("req-0", 0))
 
         # Next allocation should come from a different big block.
-        extra = bbpool.allocate_for_request(1, "req-0")
+        extra = bbpool.allocate_for_request(1, ("req-0", 0))
         big_id = extra[0].block_id // R
         assert big_id != 1, "Should have moved to a new big block"
 
@@ -172,12 +176,12 @@ class TestBigBlockPool:
         pool = _make_block_pool(num_big_blocks=2)  # only 1 usable big block
         bbpool = BigBlockPool(pool, R)
 
-        blocks = bbpool.allocate_for_request(R, "req-0")
+        blocks = bbpool.allocate_for_request(R, ("req-0", 0))
         # Free them all.
         pool.free_blocks(blocks)
 
         # Should be able to allocate again.
-        blocks2 = bbpool.allocate_for_request(1, "req-1")
+        blocks2 = bbpool.allocate_for_request(1, ("req-1", 0))
         assert len(blocks2) == 1
 
     def test_null_block_unavailable(self):
@@ -185,25 +189,25 @@ class TestBigBlockPool:
         pool = _make_block_pool(num_big_blocks=2)
         bbpool = BigBlockPool(pool, R)
 
-        blocks = bbpool.allocate_for_request(R, "req-0")
+        blocks = bbpool.allocate_for_request(R, ("req-0", 0))
         for b in blocks:
             assert b.block_id // R != 0, "Big block 0 should never be allocated"
 
     def test_exhaustion_raises(self):
-        """Allocating more big blocks than available raises RuntimeError."""
+        """Allocating more big blocks than available raises BigBlockExhaustedError."""
         pool = _make_block_pool(num_big_blocks=2)  # 1 usable
         bbpool = BigBlockPool(pool, R)
 
-        bbpool.allocate_for_request(R, "req-0")  # fills the only usable one
-        with pytest.raises(RuntimeError, match="No free big blocks"):
-            bbpool.allocate_for_request(1, "req-1")
+        bbpool.allocate_for_request(R, ("req-0", 0))  # fills the only usable one
+        with pytest.raises(BigBlockExhaustedError):
+            bbpool.allocate_for_request(1, ("req-1", 0))
 
     def test_free_request_reserves(self):
         """Freeing reserves releases unused sub-blocks."""
         pool = _make_block_pool(num_big_blocks=3)
         bbpool = BigBlockPool(pool, R)
 
-        bbpool.allocate_for_request(1, "req-0")
+        bbpool.allocate_for_request(1, ("req-0", 0))
         assert bbpool.get_num_reserved("req-0") == R - 1
 
         bbpool.free_request_reserves("req-0")
@@ -214,11 +218,11 @@ class TestBigBlockPool:
         pool = _make_block_pool(num_big_blocks=4)
         bbpool = BigBlockPool(pool, R)
 
-        blocks = bbpool.allocate_for_request(R, "req-0")
+        blocks = bbpool.allocate_for_request(R, ("req-0", 0))
 
         # Simulate caching: assign hashes to sub-blocks.
         for i, blk in enumerate(blocks):
-            blk.block_hash = (i, None)
+            blk.block_hash = (i, None)  # TODO: wtf?
             pool.cached_block_hash_to_block.insert((i, None), blk)
 
         # Evict one sibling — should evict all.
@@ -458,7 +462,7 @@ class TestRBLNKVCacheManager:
         with mock.patch.object(
             mgr,
             "_swap_tail_to_fresh_big_block",
-            side_effect=RuntimeError("No free big blocks"),
+            side_effect=BigBlockExhaustedError("No free big blocks"),
         ):
             result = mgr.allocate_slots(req2, num_tokens - n_comp2, n_comp2, computed2)
 

@@ -71,6 +71,10 @@ class KVCacheCopyOp:
     num_tokens: int
 
 
+class BigBlockExhaustedError(Exception):
+    """Raised when no free big blocks are available."""
+
+
 # ---------------------------------------------------------------------------
 # BigBlockPool
 # ---------------------------------------------------------------------------
@@ -113,8 +117,10 @@ class BigBlockPool:
             self._free_big_blocks.append(big_id)
             self._free_big_block_set.add(big_id)
 
-        # -- Per-request reserves -------------------------------------------
-        self._req_reserves: dict[str, list[KVCacheBlock]] = defaultdict(list)
+        # (request id, group id) ↦ list of reserved sub-blocks
+        self._req_reserves: dict[tuple[str, int], list[KVCacheBlock]] = defaultdict(
+            list
+        )
 
         # Save unhooked evict for use in _pop_big_block.
         self._original_evict = block_pool._maybe_evict_cached_block
@@ -126,16 +132,16 @@ class BigBlockPool:
     # -- allocation ---------------------------------------------------------
 
     def allocate_for_request(
-        self, num_blocks: int, request_id: str
+        self, num_blocks: int, reserve_key: tuple[str, int]
     ) -> list[KVCacheBlock]:
-        """Return *num_blocks* sub-blocks for *request_id*.
+        """Return *num_blocks* sub-blocks for *reserve_key*.
 
         Serves from the per-request reserve first.  When the reserve is
         exhausted, allocates a whole big block (R sub-blocks), returns one,
         and puts the rest in the reserve.
         """
         result: list[KVCacheBlock] = []
-        reserve = self._req_reserves[request_id]
+        reserve = self._req_reserves[reserve_key]
 
         try:
             while len(result) < num_blocks:
@@ -145,24 +151,27 @@ class BigBlockPool:
                     big_subs = self._allocate_big_block()
                     result.append(big_subs[0])
                     reserve.extend(big_subs[1:])
-        except RuntimeError:
-            # Put partial result back into reserve to avoid leaking blocks.
+        except BigBlockExhaustedError:
+            # _allocate_big_block failed mid-loop.  The blocks already
+            # popped from the reserve (in `result`) must go back so
+            # they aren't leaked.  Prepend to preserve offset order.
             reserve[:0] = result
             raise
 
         return result
 
     def _allocate_big_block(self) -> list[KVCacheBlock]:
-        """Find a free big block and pop all R sub-blocks."""
+        """Find a free big block and pop all R sub-blocks.
+        Raises BigBlockExhaustedError if no free big block is available."""
         while self._free_big_blocks:
             big_id = self._free_big_blocks.popleft()
             self._free_big_block_set.discard(big_id)
             if self._is_big_block_free(big_id):
                 return self._pop_big_block(big_id)
 
-        # NOTE: We must use exception because this is called by upstream
-        # allocate_slots and there's no way to return an error code.
-        raise RuntimeError("No free big blocks available for allocation")
+        # NOTE: We must use exception because this is eventually called by
+        # upstream allocate_slots and there's no way to return an error code.
+        raise BigBlockExhaustedError
 
     def _is_big_block_free(self, big_id: int) -> bool:
         base = big_id * self.R
@@ -183,29 +192,16 @@ class BigBlockPool:
     # -- freeing ------------------------------------------------------------
 
     def free_request_reserves(self, request_id: str) -> None:
-        """Release any reserved (unused) sub-blocks for a request.
-
-        Reserves are keyed by ``{request_id}:{group_id}``.  This method
-        frees all matching keys.
-        """
-        # Collect all matching keys to avoid mutating dict during iteration.
-        prefix = f"{request_id}:"
+        """Release all reserved sub-blocks for *request_id* across all groups."""
         to_free: list[KVCacheBlock] = []
-        keys_to_remove = [
-            k for k in self._req_reserves if k == request_id or k.startswith(prefix)
-        ]
+        keys_to_remove = [k for k in self._req_reserves if k[0] == request_id]
         for k in keys_to_remove:
             to_free.extend(self._req_reserves.pop(k))
         if to_free:
             self.pool.free_blocks(to_free)
 
     def get_num_reserved(self, request_id: str) -> int:
-        prefix = f"{request_id}:"
-        return sum(
-            len(v)
-            for k, v in self._req_reserves.items()
-            if k == request_id or k.startswith(prefix)
-        )
+        return sum(len(v) for k, v in self._req_reserves.items() if k[0] == request_id)
 
     # -- hooks --------------------------------------------------------------
 
@@ -360,9 +356,7 @@ class RBLNKVCacheManager(KVCacheManager):
             num_new = num_required - len(req_blocks)
             if num_new <= 0:
                 return []
-            # Use (request_id, group_id) as the reserve key so each group
-            # gets its own contiguous big-block allocation.
-            reserve_key = f"{request_id}:{group_id}"
+            reserve_key = (request_id, group_id)
             new_blocks = big_pool.allocate_for_request(num_new, reserve_key)
             req_blocks.extend(new_blocks)
             return new_blocks
@@ -399,9 +393,7 @@ class RBLNKVCacheManager(KVCacheManager):
             if len(blk_list) < tail_count:
                 # Shouldn't happen, but guard against it.
                 # Release any refs already acquired.
-                self.block_pool.free_blocks(
-                    [pg.src_ref_block for pg in per_group]
-                )
+                self.block_pool.free_blocks([pg.src_ref_block for pg in per_group])
                 return computed_blocks, num_computed_tokens
 
             src_block = blk_list[-tail_count]
@@ -463,7 +455,7 @@ class RBLNKVCacheManager(KVCacheManager):
                     tail_count,
                     request.request_id,
                 )
-            except RuntimeError:
+            except BigBlockExhaustedError:
                 # Can't allocate a big block for the copy destination.
                 # Fall back to truncation: drop the partial tail.
                 self._truncate_tail(new_computed_blocks, tail_count)
@@ -482,16 +474,14 @@ class RBLNKVCacheManager(KVCacheManager):
                 delay_cache_blocks,
                 num_encoder_tokens,
             )
-        except RuntimeError as e:
-            if "No free big blocks" in str(e):
-                logger.warning(
-                    "Big-block allocation failed for request %s: %s",
-                    request.request_id,
-                    e,
-                )
-                result = None
-            else:
-                raise
+        except BigBlockExhaustedError:
+            # The patched allocator inside super().allocate_slots() could
+            # not find a free big block.  Treat as allocation failure.
+            logger.warning(
+                "Big-block allocation failed for request %s",
+                request.request_id,
+            )
+            result = None
 
         if result is None:
             if all_z_blocks is not None:
@@ -575,27 +565,30 @@ class RBLNKVCacheManager(KVCacheManager):
         contains the freshly allocated sub-blocks at offsets 0..tail_count-1
         of their new big block.
 
-        Raises RuntimeError if a big block cannot be allocated.  On failure
-        any already-allocated Z blocks for prior groups are released and the
-        original tail blocks are restored.
+        Raises BigBlockExhaustedError if a big block cannot be allocated.
+        On failure any already-allocated Z blocks for prior groups are
+        released and the original tail blocks are restored.
         """
         all_z_blocks: list[list[KVCacheBlock]] = []
         saved_tails: list[list[KVCacheBlock]] = []
         try:
-            # TODO: blk_list type is Sequence, so should not mutate? When is it not a list?
+            # KVCacheBlocks.blocks is typed as tuple[Sequence[...], ...] but
+            # the runtime type is always list.
             for group_id, blk_list in enumerate(new_computed_blocks.blocks):
+                assert isinstance(blk_list, list)
                 saved_tails.append(list(blk_list[-tail_count:]))
-                reserve_key = f"{request_id}:{group_id}"
+                reserve_key = (request_id, group_id)
                 z_blocks = self.big_block_pool.allocate_for_request(
                     tail_count, reserve_key
                 )
                 del blk_list[-tail_count:]
                 blk_list.extend(z_blocks)
                 all_z_blocks.append(z_blocks)
-        except RuntimeError:
+        except BigBlockExhaustedError:
             # Undo already-swapped groups: remove z_blocks, restore originals.
             for i, z_blocks in enumerate(all_z_blocks):
                 blk_list = new_computed_blocks.blocks[i]
+                assert isinstance(blk_list, list)
                 del blk_list[-tail_count:]
                 blk_list.extend(saved_tails[i])
                 self.block_pool.free_blocks(z_blocks)
