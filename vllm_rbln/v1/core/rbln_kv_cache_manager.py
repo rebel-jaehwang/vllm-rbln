@@ -20,7 +20,8 @@ See docs/sub_block_prefix_caching.md for design overview and rationale.
 from __future__ import annotations
 
 import logging
-from collections import defaultdict, deque
+from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -80,6 +81,60 @@ class BigBlockExhaustedError(Exception):
 # ---------------------------------------------------------------------------
 
 
+class _FreeBigBlockNode:
+    """Doubly-linked list node for big-block LRU tracking."""
+
+    __slots__ = ("big_id", "prev", "next")
+
+    def __init__(self, big_id: int) -> None:
+        self.big_id = big_id
+        self.prev: _FreeBigBlockNode | None = None
+        self.next: _FreeBigBlockNode | None = None
+
+
+class _FreeBigBlockList:
+    """LRU-ordered doubly-linked list of free big blocks.
+
+    Head = LRU (oldest / evict-first), Tail = MRU (newest).
+    O(1) append (tail), popleft (head), and remove (by node).
+    """
+
+    def __init__(self) -> None:
+        self._head = _FreeBigBlockNode(-1)  # sentinel
+        self._tail = _FreeBigBlockNode(-1)  # sentinel
+        self._head.next = self._tail
+        self._tail.prev = self._head
+        self.count = 0
+
+    def append(self, node: _FreeBigBlockNode) -> None:
+        """Insert *node* at the tail (MRU end)."""
+        last = self._tail.prev
+        assert last is not None
+        last.next = node
+        node.prev = last
+        node.next = self._tail
+        self._tail.prev = node
+        self.count += 1
+
+    def remove(self, node: _FreeBigBlockNode) -> None:
+        """Remove *node* from the list."""
+        assert node.prev is not None and node.next is not None
+        node.prev.next = node.next
+        node.next.prev = node.prev
+        node.prev = node.next = None
+        self.count -= 1
+
+    def popleft(self) -> _FreeBigBlockNode:
+        """Pop from the head (LRU end)."""
+        node = self._head.next
+        assert node is not self._tail and node is not None
+        self.remove(node)
+        return node
+
+    def __len__(self) -> int:
+        return self.count
+
+
 class BigBlockPool:
     """Manages big-block-level allocation on top of a sub-block BlockPool.
 
@@ -87,13 +142,18 @@ class BigBlockPool:
     adds:
 
     * Per-request reserves: when a big block is allocated, only the
-      first sub-block is returned immediately; the remaining ``R − 1``
-      sub-blocks are kept in a reserve and served on subsequent calls.
-    * Free big-block tracking: a big block is "free" when all R
-      sub-blocks have ``ref_cnt == 0``.  We maintain a deque for fast
-      allocation.
-    * Atomic eviction: all R sub-blocks are evicted together
-      (installed as a hook on ``_maybe_evict_cached_block``).
+      requested sub-blocks are returned; the remaining go into a reserve
+      and are served on subsequent calls for the same (request, group).
+    * Free big-block tracking with LRU eviction order:
+      A doubly-linked list (``_free_list``) tracks big blocks where all R
+      sub-blocks have ``ref_cnt == 0``.  A big block enters the tail
+      (MRU end) when its last sub-block is freed, and allocation pops
+      from the head (LRU end).  When any sub-block is touched (prefix
+      cache hit), its big block is removed from the list.  This gives
+      proper big-block-level LRU with O(1) operations.
+    * Atomic hash eviction: a hook on ``_maybe_evict_cached_block``
+      clears the cached hashes of all R siblings when any one is evicted
+      (used by ``evict_blocks`` from the KV connector path).
     """
 
     def __init__(self, block_pool: BlockPool, sub_blocks_per_big_block: int) -> None:
@@ -110,12 +170,19 @@ class BigBlockPool:
             self.pool.free_block_queue.remove(blk)
             blk.ref_cnt = 1  # prevent allocation
 
-        # -- Free big-block tracking ----------------------------------------
-        self._free_big_blocks: deque[int] = deque()
-        self._free_big_block_set: set[int] = set()
+        # -- Free big-block tracking (LRU-ordered) ----------------------------
+        # Doubly-linked list: head = LRU (evict first), tail = MRU.
+        # A big block enters the tail when all R sub-blocks become free
+        # (via the tracked_free_blocks hook).  Allocation pops from the
+        # head.  Touch removes from the list; re-freeing re-appends at tail.
+        self._free_list = _FreeBigBlockList()
+        self._big_block_nodes: list[_FreeBigBlockNode | None] = [
+            None
+        ] * self.N  # index by big_id
         for big_id in range(1, self.N):
-            self._free_big_blocks.append(big_id)
-            self._free_big_block_set.add(big_id)
+            node = _FreeBigBlockNode(big_id)
+            self._big_block_nodes[big_id] = node
+            self._free_list.append(node)
 
         # (request id, group id) ↦ list of reserved sub-blocks
         self._req_reserves: dict[tuple[str, int], list[KVCacheBlock]] = defaultdict(
@@ -127,6 +194,7 @@ class BigBlockPool:
 
         # -- Install hooks --------------------------------------------------
         self._install_free_hook()
+        self._install_touch_hook()
         self._install_eviction_hook()
 
     # -- allocation ---------------------------------------------------------
@@ -161,21 +229,12 @@ class BigBlockPool:
         return result
 
     def _allocate_big_block(self) -> list[KVCacheBlock]:
-        """Find a free big block and pop all R sub-blocks.
+        """Pop the LRU free big block and return all R sub-blocks.
         Raises BigBlockExhaustedError if no free big block is available."""
-        while self._free_big_blocks:
-            big_id = self._free_big_blocks.popleft()
-            self._free_big_block_set.discard(big_id)
-            if self._is_big_block_free(big_id):
-                return self._pop_big_block(big_id)
-
-        # NOTE: We must use exception because this is eventually called by
-        # upstream allocate_slots and there's no way to return an error code.
-        raise BigBlockExhaustedError
-
-    def _is_big_block_free(self, big_id: int) -> bool:
-        base = big_id * self.R
-        return all(self.pool.blocks[base + off].ref_cnt == 0 for off in range(self.R))
+        if len(self._free_list) == 0:
+            raise BigBlockExhaustedError
+        node = self._free_list.popleft()
+        return self._pop_big_block(node.big_id)
 
     def _pop_big_block(self, big_id: int) -> list[KVCacheBlock]:
         """Remove all R sub-blocks of *big_id* from the free queue."""
@@ -206,12 +265,16 @@ class BigBlockPool:
     # -- hooks --------------------------------------------------------------
 
     def _install_free_hook(self) -> None:
-        """Wrap ``BlockPool.free_blocks`` to track big-block state."""
+        """Wrap ``BlockPool.free_blocks`` to maintain the big-block LRU list.
+
+        When all R sub-blocks of a big block reach ``ref_cnt == 0``, the
+        big block is appended to the **tail** (MRU end) of the free list.
+        """
         original_free = self.pool.free_blocks
         R = self.R
-        blocks = self.pool.blocks
-        free_set = self._free_big_block_set
-        free_deque = self._free_big_blocks
+        pool_blocks = self.pool.blocks
+        free_list = self._free_list
+        nodes = self._big_block_nodes
 
         def tracked_free_blocks(ordered_blocks: Iterable[KVCacheBlock]) -> None:
             blocks_list = list(ordered_blocks)
@@ -223,12 +286,44 @@ class BigBlockPool:
                 if big_id == 0 or big_id in checked:
                     continue
                 checked.add(big_id)
-                if big_id not in free_set:
-                    if all(blocks[big_id * R + off].ref_cnt == 0 for off in range(R)):
-                        free_deque.append(big_id)
-                        free_set.add(big_id)
+                node = nodes[big_id]
+                # Only add if not already in the free list (node.prev is None
+                # when not linked) and all siblings are free.
+                if node is not None and node.prev is None:
+                    if all(
+                        pool_blocks[big_id * R + off].ref_cnt == 0 for off in range(R)
+                    ):
+                        free_list.append(node)
 
         self.pool.free_blocks = tracked_free_blocks  # type: ignore[assignment]
+
+    def _install_touch_hook(self) -> None:
+        """Wrap ``BlockPool.touch`` to remove big blocks from the free list.
+
+        When a sub-block is touched (prefix cache hit), its big block is
+        no longer fully free and must be removed from the LRU list.  When
+        it later becomes fully free again, the free hook re-appends it at
+        the tail (MRU end), preserving LRU order.
+        """
+        original_touch = self.pool.touch
+        R = self.R
+        free_list = self._free_list
+        nodes = self._big_block_nodes
+
+        def tracked_touch(
+            blocks: tuple[Sequence[KVCacheBlock], ...],
+        ) -> None:
+            original_touch(blocks)
+            for blocks_per_group in blocks:
+                for blk in blocks_per_group:
+                    big_id = blk.block_id // R
+                    node = nodes[big_id]
+                    # Remove from free list if present (node.prev is not None
+                    # when linked).
+                    if node is not None and node.prev is not None:
+                        free_list.remove(node)
+
+        self.pool.touch = tracked_touch  # type: ignore[assignment]
 
     def _install_eviction_hook(self) -> None:
         """Wrap ``_maybe_evict_cached_block`` to evict all siblings."""
@@ -408,7 +503,7 @@ class RBLNKVCacheManager(KVCacheManager):
 
             # Hold a temporary ref on the source block to prevent eviction.
             # Released via _release_partial_ref → block_pool.free_blocks,
-            # which keeps BigBlockPool's free deque in sync.
+            # which keeps BigBlockPool's free list in sync.
             if src_block.ref_cnt == 0:
                 self.block_pool.free_block_queue.remove(src_block)
             src_block.ref_cnt += 1

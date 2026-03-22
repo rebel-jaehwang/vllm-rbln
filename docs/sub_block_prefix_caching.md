@@ -43,8 +43,8 @@ TODO: eligibility.
                    │  allocation / eviction hooks
 ┌──────────────────▼──────────────────────────────┐
 │                BigBlockPool                     │
-│  per-request reserves,  free big-block deque    │
-│  atomic eviction: all R sub-blocks together     │
+│  per-request reserves,  LRU free big-block list │
+│  hooks: free_blocks, touch, evict               │
 └──────────────────┬──────────────────────────────┘
                    │
 ┌──────────────────▼──────────────────────────────┐
@@ -77,12 +77,22 @@ TODO: the key data structure that
   the remaining sub-blocks go into a reserve list.
   Subsequent allocations for the same request draw from the reserve first,
   so that TODO.
-* Free big-block tracking:
-  A deque of big-block IDs whose R sub-blocks all have `ref_cnt == 0`.
-  Updated by a hook on `BlockPool.free_blocks`.
-* Atomic eviction:
+* Free big-block tracking (LRU):
+  A doubly-linked list (`_FreeBigBlockList`) of free big blocks in LRU order.
+  Head = LRU (evict first), tail = MRU (evict last).
+  A big block enters the tail when all R sub-blocks become free
+  (via a hook on `BlockPool.free_blocks`).
+  Allocation pops from the head.
+  When any sub-block is touched (prefix cache hit on a free big block),
+  the big block is removed from the list (via a hook on `BlockPool.touch`);
+  when it later becomes fully free again, it re-enters at the tail,
+  preserving proper LRU ordering.
+* Atomic hash eviction:
   A hook on `BlockPool._maybe_evict_cached_block` ensures that
-  evicting any sub-block also evicts all its siblings in the same big block.
+  evicting any sub-block's cached hash also clears all its siblings'
+  hashes in the same big block.
+  (This hook is used by the KV connector's `evict_blocks` path;
+  the normal allocation path evicts hashes directly in `_pop_big_block`.)
 
 ### 2. RBLNKVCacheManager
 

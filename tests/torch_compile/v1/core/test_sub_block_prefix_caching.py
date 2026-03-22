@@ -231,6 +231,97 @@ class TestBigBlockPool:
         for blk in blocks:
             assert blk.block_hash is None, "All siblings should be evicted"
 
+    # -- LRU ordering tests -------------------------------------------------
+
+    def test_lru_order_basic(self):
+        """Big blocks freed earlier are allocated first (LRU eviction)."""
+        pool = _make_block_pool(num_big_blocks=4)  # big blocks 1, 2, 3
+        bbpool = BigBlockPool(pool, R)
+
+        # Allocate all 3 usable big blocks.
+        b1 = bbpool.allocate_for_request(R, ("req-a", 0))
+        b2 = bbpool.allocate_for_request(R, ("req-b", 0))
+        b3 = bbpool.allocate_for_request(R, ("req-c", 0))
+        big1 = b1[0].block_id // R
+        big2 = b2[0].block_id // R
+        big3 = b3[0].block_id // R
+
+        # Free in order: b2, b3, b1.
+        pool.free_blocks(b2)
+        pool.free_blocks(b3)
+        pool.free_blocks(b1)
+
+        # Reallocate: should get b2's big block first (freed earliest = LRU).
+        r1 = bbpool.allocate_for_request(R, ("req-d", 0))
+        r2 = bbpool.allocate_for_request(R, ("req-e", 0))
+        r3 = bbpool.allocate_for_request(R, ("req-f", 0))
+        assert r1[0].block_id // R == big2, (
+            "LRU big block (freed first) should be allocated first"
+        )
+        assert r2[0].block_id // R == big3
+        assert r3[0].block_id // R == big1, (
+            "MRU big block (freed last) should be allocated last"
+        )
+
+    def test_lru_order_touch_refreshes(self):
+        """A big block that is touched (cache hit) gets refreshed in LRU order."""
+        pool = _make_block_pool(num_big_blocks=4)  # big blocks 1, 2, 3
+        bbpool = BigBlockPool(pool, R)
+
+        # Allocate and free all 3 big blocks.
+        b1 = bbpool.allocate_for_request(R, ("req-a", 0))
+        b2 = bbpool.allocate_for_request(R, ("req-b", 0))
+        b3 = bbpool.allocate_for_request(R, ("req-c", 0))
+        big1 = b1[0].block_id // R
+        big2 = b2[0].block_id // R
+        big3 = b3[0].block_id // R
+
+        pool.free_blocks(b1)
+        pool.free_blocks(b2)
+        pool.free_blocks(b3)
+        # LRU order: big1 (oldest) → big2 → big3 (newest)
+
+        # Touch big1 (simulates a prefix cache hit) then free it.
+        # This should move big1 to the MRU end.
+        pool.touch((b1,))
+        pool.free_blocks(b1)
+        # LRU order now: big2 → big3 → big1
+
+        r1 = bbpool.allocate_for_request(R, ("req-d", 0))
+        r2 = bbpool.allocate_for_request(R, ("req-e", 0))
+        r3 = bbpool.allocate_for_request(R, ("req-f", 0))
+        assert r1[0].block_id // R == big2, "big2 is LRU (never touched)"
+        assert r2[0].block_id // R == big3
+        assert r3[0].block_id // R == big1, "big1 was touched → now MRU"
+
+    def test_lru_stale_entries_skipped(self):
+        """Big blocks that become non-free (stale in deque) are skipped."""
+        pool = _make_block_pool(num_big_blocks=4)  # big blocks 1, 2, 3
+        bbpool = BigBlockPool(pool, R)
+
+        # Allocate big block 1, free it → enters _free_big_blocks.
+        b1 = bbpool.allocate_for_request(R, ("req-a", 0))
+        # big1 = b1[0].block_id // R
+        pool.free_blocks(b1)
+
+        # Touch one sub-block of big1 → big1 is no longer fully free,
+        # but still in the deque as a stale entry.
+        pool.touch(([b1[0]],))
+
+        # Allocate big block 2 and 3, free them.
+        b2 = bbpool.allocate_for_request(R, ("req-b", 0))
+        b3 = bbpool.allocate_for_request(R, ("req-c", 0))
+        big2 = b2[0].block_id // R
+        big3 = b3[0].block_id // R
+        pool.free_blocks(b2)
+        pool.free_blocks(b3)
+
+        # Now allocate: big1 is stale (not fully free), should be skipped.
+        r1 = bbpool.allocate_for_request(R, ("req-d", 0))
+        assert r1[0].block_id // R == big2, "Stale big1 should be skipped"
+        r2 = bbpool.allocate_for_request(R, ("req-e", 0))
+        assert r2[0].block_id // R == big3
+
 
 # ===========================================================================
 # RBLNKVCacheManager Tests
