@@ -70,16 +70,28 @@ def _make_kv_cache_config(
     sub_block_size: int = SUB_BLOCK_SIZE,
     num_groups: int = 1,
     hybrid: bool = False,
+    sliding_window: int | None = None,
 ) -> KVCacheConfig:
     """Create a KVCacheConfig.
 
     Args:
         hybrid: If True and num_groups >= 2, the first group uses
             FullAttentionSpec and the rest use SlidingWindowSpec.
+        sliding_window: Window size for SlidingWindowSpec groups.
+            When ``hybrid=False``, ALL groups use SlidingWindowSpec.
+            When ``hybrid=True``, only non-first groups use it
+            (group 0 stays FullAttention).
     """
     groups: list[KVCacheGroupSpec] = []
     for g in range(num_groups):
-        if hybrid and g > 0:
+        if sliding_window is not None:
+            if hybrid and g == 0:
+                spec = FullAttentionSpec(sub_block_size, 1, 1, torch.float32, False)
+            else:
+                spec = SlidingWindowSpec(
+                    sub_block_size, 1, 1, torch.float32, sliding_window=sliding_window
+                )
+        elif hybrid and g > 0:
             spec = SlidingWindowSpec(
                 sub_block_size, 1, 1, torch.float32, sliding_window=64
             )
@@ -741,22 +753,41 @@ class TestSubBlockSchedulerIntegration:
         big_block_size: int = BIG_BLOCK_SIZE,
         sub_block_size: int = SUB_BLOCK_SIZE,
         max_num_seqs: int = 4,
+        sliding_window: int | None = None,
+        num_groups: int = 1,
+        hybrid: bool = False,
     ):
         """Create a scheduler with sub-block caching enabled.
 
         We create the scheduler normally and then replace its KV cache
         manager with an RBLNKVCacheManager.
+
+        Args:
+            sliding_window: Window size for SlidingWindowSpec groups.
+            num_groups: Number of KV cache groups.
+            hybrid: If True, group 0 = FullAttention, rest = SlidingWindow.
         """
+        R = big_block_size // sub_block_size
         scheduler = create_scheduler(
             block_size=sub_block_size,
-            num_blocks=num_big_blocks * (big_block_size // sub_block_size),
+            num_blocks=num_big_blocks * R,
             max_num_batched_tokens=big_block_size * 4,
-            max_model_len=big_block_size * 4,
+            max_model_len=big_block_size * num_big_blocks,
             enable_prefix_caching=True,
             max_num_seqs=max_num_seqs,
         )
         # Simulate platform stashing _rbln_big_block_size.
         scheduler.cache_config._rbln_big_block_size = big_block_size
+
+        # Override kv_cache_config if non-default config requested.
+        if sliding_window is not None or num_groups > 1 or hybrid:
+            scheduler.kv_cache_config = _make_kv_cache_config(
+                num_big_blocks=num_big_blocks,
+                sub_block_size=sub_block_size,
+                sliding_window=sliding_window,
+                num_groups=num_groups,
+                hybrid=hybrid,
+            )
 
         # Replace with RBLNKVCacheManager.
         if RBLNKVCacheManager.can_use_sub_block_caching(
@@ -887,3 +918,172 @@ class TestSubBlockSchedulerIntegration:
         op = output2.kv_cache_copy_ops[0]
         assert op.num_tokens == SUB_BLOCK_SIZE * 2
         assert op.src_big_block_id != op.dst_big_block_id
+
+    # -- Sliding window tests -----------------------------------------------
+
+    def test_sliding_window_basic_request(self):
+        """A single request is scheduled with sliding window + sub-block caching."""
+        _ensure_none_hash()
+        # sliding_window = BIG_BLOCK_SIZE + 1 = 17 tokens.
+        scheduler = self._create_sub_block_scheduler(
+            num_big_blocks=8,
+            sliding_window=BIG_BLOCK_SIZE + 1,
+        )
+
+        requests = create_requests(
+            1,
+            num_tokens=BIG_BLOCK_SIZE,
+            max_tokens=1,
+            block_size=SUB_BLOCK_SIZE,
+        )
+        scheduler.add_request(requests[0])
+        output = scheduler.schedule()
+        assert len(output.scheduled_new_reqs) == 1
+
+        new_req = output.scheduled_new_reqs[0]
+        block_ids = new_req.block_ids[0]
+        assert len(block_ids) == R
+        big_ids = {sid // R for sid in block_ids}
+        assert len(big_ids) == 1
+
+    def test_sliding_window_frees_old_big_blocks(self):
+        """After decode, sliding window frees old sub-blocks and
+        big blocks re-enter the free list."""
+        _ensure_none_hash()
+        # sliding_window=17: covers just over 1 big block.
+        # Prompt: 3 big blocks = 48 tokens.
+        # After first decode: skipped = 48 - 17 + 1 = 32 tokens → 8 sub-blocks
+        # = 2 full big blocks freed.
+        num_big_blocks = 8
+        sliding_window = BIG_BLOCK_SIZE + 1
+        prompt_len = BIG_BLOCK_SIZE * 3
+
+        scheduler = self._create_sub_block_scheduler(
+            num_big_blocks=num_big_blocks,
+            sliding_window=sliding_window,
+        )
+        mgr = scheduler.kv_cache_manager
+        assert isinstance(mgr, RBLNKVCacheManager)
+
+        free_before_prefill = len(mgr.big_block_pool._free_list)
+
+        requests = create_requests(
+            1,
+            num_tokens=prompt_len,
+            max_tokens=64,
+            block_size=SUB_BLOCK_SIZE,
+        )
+        scheduler.add_request(requests[0])
+
+        # Prefill: allocates 3 big blocks.
+        output1 = scheduler.schedule()
+        runner_output1 = create_runner_output(output1, 100)
+        scheduler.update_from_output(output1, runner_output1)
+
+        free_after_prefill = len(mgr.big_block_pool._free_list)
+        assert free_after_prefill == free_before_prefill - 3
+
+        # Decode: remove_skipped_blocks frees 8 sub-blocks = 2 big blocks.
+        output2 = scheduler.schedule()
+        runner_output2 = create_runner_output(output2, 101)
+        scheduler.update_from_output(output2, runner_output2)
+
+        free_after_decode = len(mgr.big_block_pool._free_list)
+        # 2 big blocks freed by sliding window, but 1 new big block allocated
+        # for the decode token (reserve was empty).  Net: +1.
+        assert free_after_decode == free_after_prefill + 1
+
+    def test_sliding_window_prefix_cache_hit(self):
+        """Prefix cache still works with sliding window: second request
+        reuses cached blocks within the window."""
+        _ensure_none_hash()
+        sliding_window = BIG_BLOCK_SIZE * 4
+
+        scheduler = self._create_sub_block_scheduler(
+            num_big_blocks=16,
+            sliding_window=sliding_window,
+        )
+
+        prompt_len = BIG_BLOCK_SIZE * 2
+        requests = create_requests(
+            2,
+            num_tokens=prompt_len,
+            max_tokens=1,
+            same_prompt=True,
+            block_size=SUB_BLOCK_SIZE,
+        )
+
+        # First request: populates cache.
+        scheduler.add_request(requests[0])
+        output1 = scheduler.schedule()
+        runner_output1 = create_runner_output(output1, 0)
+        scheduler.update_from_output(output1, runner_output1)
+
+        # Second request: should get cache hits.
+        scheduler.add_request(requests[1])
+        output2 = scheduler.schedule()
+        assert len(output2.scheduled_new_reqs) == 1
+
+        new_req = output2.scheduled_new_reqs[0]
+        assert new_req.num_computed_tokens >= BIG_BLOCK_SIZE
+
+    # -- Hybrid (full attention + sliding window) tests ---------------------
+
+    def test_hybrid_full_and_sliding_window(self):
+        """Hybrid: group 0 = full attention, group 1 = sliding window.
+        After decode, group 1 frees old big blocks while group 0 keeps all."""
+        _ensure_none_hash()
+        sliding_window_size = BIG_BLOCK_SIZE + 1  # 17 tokens
+        prompt_len = BIG_BLOCK_SIZE * 3  # 48 tokens → 3 big blocks per group
+        num_big_blocks = 16
+
+        scheduler = self._create_sub_block_scheduler(
+            num_big_blocks=num_big_blocks,
+            num_groups=2,
+            hybrid=True,
+            sliding_window=sliding_window_size,
+        )
+        mgr = scheduler.kv_cache_manager
+        assert isinstance(mgr, RBLNKVCacheManager)
+        assert len(mgr.coordinator.single_type_managers) == 2
+
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            SlidingWindowManager,
+        )
+
+        assert isinstance(mgr.coordinator.single_type_managers[0], FullAttentionManager)
+        assert isinstance(mgr.coordinator.single_type_managers[1], SlidingWindowManager)
+
+        free_before = len(mgr.big_block_pool._free_list)
+
+        requests = create_requests(
+            1,
+            num_tokens=prompt_len,
+            max_tokens=64,
+            block_size=SUB_BLOCK_SIZE,
+        )
+        scheduler.add_request(requests[0])
+
+        # Prefill: 3 big blocks per group = 6 total.
+        output1 = scheduler.schedule()
+        assert len(output1.scheduled_new_reqs) == 1
+        new_req = output1.scheduled_new_reqs[0]
+        assert len(new_req.block_ids) == 2  # 2 groups
+
+        runner_output1 = create_runner_output(output1, 100)
+        scheduler.update_from_output(output1, runner_output1)
+
+        free_after_prefill = len(mgr.big_block_pool._free_list)
+        assert free_after_prefill == free_before - 6
+
+        # Decode:
+        # Group 0 (full attn): 1 new big block allocated, nothing freed.
+        # Group 1 (sliding window=17): 2 big blocks freed, 1 new allocated.
+        # Net: 2 freed - 2 allocated = 0.
+        output2 = scheduler.schedule()
+        runner_output2 = create_runner_output(output2, 101)
+        scheduler.update_from_output(output2, runner_output2)
+
+        free_after_decode = len(mgr.big_block_pool._free_list)
+        assert free_after_decode == free_after_prefill

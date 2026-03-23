@@ -215,10 +215,12 @@ All the above mechanics apply per group:
   All refs are released together in `drain_pending_copy_ops`
   or on failure in `_release_partial_ref`.
 * Z-block allocation:
-  `_swap_tail_to_fresh_big_block` allocates a separate destination big block per group.
-  On allocation failure, already-swapped groups are rolled back
-  (original tail blocks restored).
-    * TODO: do it more cleanly without rollback?
+  `_swap_tail_to_fresh_big_block` allocates a separate destination big block per group
+  using a two-phase approach:
+    1. **Phase 1 (fallible):** Allocate Z blocks for all groups.
+       On failure, free only what was allocated so far.
+    2. **Phase 2 (infallible):** Swap tails in `new_computed_blocks`.
+  Because allocation is separated from mutation, there is no state to undo.
 * Copy ops:
   `allocate_slots` generates one `KVCacheCopyOp` per group.
 
@@ -243,10 +245,10 @@ Sub-block caching activates when all of the following hold:
       Currently it copies for all layers, so it is not applicable to multi-group.
     * **Synchronous.**
       Currently it is blocking.
-* Full-attention-only models tested.
-  While the code checks for eligible spec types, thorough testing with sliding
-  window or chunked local attention has not been done.
-    * TODO: do it
+* Sliding window / chunked local attention models:
+  Basic sliding window behavior (freeing big blocks outside the window) is tested,
+  including hybrid models (full attention + sliding window groups).
+  Chunked local attention has not been tested.
 * Memory overhead of reserves.
   When a request uses only `k` of R sub-blocks in its last big block,
   the remaining `R − k` sub-blocks are reserved (unavailable to other requests) until the request completes.

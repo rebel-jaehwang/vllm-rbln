@@ -672,32 +672,28 @@ class RBLNKVCacheManager(KVCacheManager):
 
         Raises BigBlockExhaustedError if a big block cannot be allocated.
         On failure any already-allocated Z blocks for prior groups are
-        released and the original tail blocks are restored.
+        released.
         """
+        # Phase 1: Allocate Z blocks for all groups (can fail).
         all_z_blocks: list[list[KVCacheBlock]] = []
-        saved_tails: list[list[KVCacheBlock]] = []
         try:
-            # KVCacheBlocks.blocks is typed as tuple[Sequence[...], ...] but
-            # the runtime type is always list.
-            for group_id, blk_list in enumerate(new_computed_blocks.blocks):
-                assert isinstance(blk_list, list)
-                saved_tails.append(list(blk_list[-tail_count:]))
+            for group_id in range(len(new_computed_blocks.blocks)):
                 z_blocks = self.big_block_pool.allocate_for_request(
                     tail_count, request_id, group_id
                 )
-                del blk_list[-tail_count:]
-                blk_list.extend(z_blocks)
                 all_z_blocks.append(z_blocks)
         except BigBlockExhaustedError:
-            # Undo already-swapped groups: remove z_blocks, restore originals.
-            for i, z_blocks in enumerate(all_z_blocks):
-                blk_list = new_computed_blocks.blocks[i]
-                assert isinstance(blk_list, list)
-                del blk_list[-tail_count:]
-                blk_list.extend(saved_tails[i])
+            for z_blocks in all_z_blocks:
                 self.block_pool.free_blocks(z_blocks)
             self.big_block_pool.free_request_reserves(request_id)
             raise
+
+        # Phase 2: Swap tails (infallible).
+        for group_id, blk_list in enumerate(new_computed_blocks.blocks):
+            assert isinstance(blk_list, list)
+            del blk_list[-tail_count:]
+            blk_list.extend(all_z_blocks[group_id])
+
         return all_z_blocks
 
     def _truncate_tail(
