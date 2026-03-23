@@ -80,12 +80,8 @@ TODO: the key data structure that
 * Free big-block tracking (LRU):
   A doubly-linked list (`_FreeBigBlockList`) of free big blocks in LRU order.
   Head = LRU (evict first), tail = MRU (evict last).
-  A big block enters the tail when all R sub-blocks are free (`ref_cnt == 0`)
-  **and** present in the upstream free queue
-  (via `_check_big_blocks_free`, called from the `free_blocks` hook
-  and `free_request_reserves`).
-  The queue-membership check prevents false positives when some sub-blocks
-  are still held in reserves (`ref_cnt == 0` but not in the queue).
+  A big block enters the tail when all R sub-blocks become free
+  (via a hook on `BlockPool.free_blocks`).
   Allocation pops from the head.
   When any sub-block is touched (prefix cache hit on a free big block),
   the big block is removed from the list (via a hook on `BlockPool.touch`);
@@ -194,34 +190,15 @@ the partial tail sub-block matches are discarded:
 * `num_new_computed_tokens` decreases; `num_new_tokens` increases.
 * The tail tokens are recomputed instead of copied.
 
-### ref_cnt Lifecycle
-
-Sub-blocks have three states:
-
-| State | ref_cnt | In free queue? | Description |
-|---|---|---|---|
-| Free | 0 | Yes | Available in upstream free queue |
-| Reserved | 0 | No | Managed by BigBlockPool reserves; not yet assigned to a request |
-| Allocated | ≥1 | No | In use by one or more requests |
-
-`_pop_big_block` removes all R sub-blocks from the free queue but does
-**not** change `ref_cnt` — they remain at 0 (reserved state).
-`allocate_for_request` sets `ref_cnt = 1` only on the sub-blocks it
-actually returns (allocated state).  The rest stay in reserves at
-`ref_cnt = 0`.
-
-`free_request_reserves` returns reserved sub-blocks to the upstream free
-queue directly (no `ref_cnt` decrement needed since they are already 0).
-
-For Z blocks specifically:
+### ref_cnt Lifecycle for Z Blocks
 
 ```
-_pop_big_block            → ref_cnt = 0  (removed from free queue)
-allocate_for_request      → ref_cnt = 1  (assigned to request)
-super() touch             → ref_cnt = 2
-free_blocks (compensate)  → ref_cnt = 1  (one ref for the request)
-request completes         → ref_cnt = 0  (block returned to free queue)
+_pop_big_block         → ref_cnt = 1  (removed from free queue)
+super() touch          → ref_cnt = 2
+free_blocks (compensate) → ref_cnt = 1  (one ref for the request)
+request completes      → ref_cnt = 0  (block returned to free queue)
 ```
+TODO: why start from 1?
 
 ## Multi-Group Support
 

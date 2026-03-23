@@ -223,14 +223,11 @@ class BigBlockPool:
                     big_subs = self._allocate_big_block()
                     blk = big_subs[0]
                     reserve.extend(big_subs[1:])
-                blk.ref_cnt = 1
                 result.append(blk)
         except BigBlockExhaustedError:
             # _allocate_big_block failed mid-loop.  The blocks already
             # popped from the reserve (in `result`) must go back so
             # they aren't leaked.  Prepend to preserve offset order.
-            for blk in result:
-                blk.ref_cnt = 0
             reserve.extendleft(reversed(result))
             raise
 
@@ -245,41 +242,29 @@ class BigBlockPool:
         return self._pop_big_block(node.big_id)
 
     def _pop_big_block(self, big_id: int) -> list[KVCacheBlock]:
-        """Remove all R sub-blocks of *big_id* from the free queue.
-
-        The returned sub-blocks have ``ref_cnt = 0`` and are **not** in the
-        upstream free queue.  The caller (``allocate_for_request``) is
-        responsible for setting ``ref_cnt = 1`` on blocks that are actually
-        assigned to a request.
-        """
+        """Remove all R sub-blocks of *big_id* from the free queue."""
         subs: list[KVCacheBlock] = []
         for offset in range(self.R):
             blk = self.pool.blocks[big_id * self.R + offset]
             self.pool.free_block_queue.remove(blk)
             # Clear cached hash (use unhooked evict to avoid sibling recursion).
             self._original_evict(blk)
+            blk.ref_cnt = 1
             subs.append(blk)
         return subs
 
     # -- freeing ------------------------------------------------------------
 
     def free_request_reserves(self, request_id: str) -> None:
-        """Release all reserved sub-blocks for *request_id* across all groups.
-
-        Reserves have ``ref_cnt = 0`` (not allocated to any request).  They
-        are re-added to the upstream free queue directly (no ``ref_cnt``
-        decrement), and the big-block free list is updated if applicable.
-        """
+        """Release all reserved sub-blocks for *request_id* across all groups."""
         groups = self._req_reserves.pop(request_id, None)
         if groups is None:
             return
         to_free: list[KVCacheBlock] = []
         for group_reserve in groups:
             to_free.extend(group_reserve)
-        if not to_free:
-            return
-        self.pool.free_block_queue.append_n(to_free)
-        self._check_big_blocks_free(to_free)
+        if to_free:
+            self.pool.free_blocks(to_free)
 
     def get_num_reserved(self, request_id: str) -> int:
         groups = self._req_reserves.get(request_id)
@@ -289,48 +274,36 @@ class BigBlockPool:
 
     # -- hooks --------------------------------------------------------------
 
-    def _check_big_blocks_free(self, blocks: Iterable[KVCacheBlock]) -> None:
-        """Add big blocks to the free list whose sub-blocks are all free.
+    def _install_free_hook(self) -> None:
+        """Wrap ``BlockPool.free_blocks`` to maintain the big-block LRU list.
 
-        A sub-block is considered free when ``ref_cnt == 0`` **and** it is
-        present in the upstream free queue (``prev_free_block is not None``).
-        The queue-membership check prevents false positives when some
-        sub-blocks are still held in reserves (``ref_cnt == 0`` but not in
-        the queue).
+        When all R sub-blocks of a big block reach ``ref_cnt == 0``, the
+        big block is appended to the **tail** (MRU end) of the free list.
         """
+        original_free = self.pool.free_blocks
         R = self.R
         pool_blocks = self.pool.blocks
         free_list = self._free_list
         nodes = self._big_block_nodes
-        checked: set[int] = set()
-        for blk in blocks:
-            big_id = blk.block_id // R
-            if big_id == 0 or big_id in checked:
-                continue
-            checked.add(big_id)
-            node = nodes[big_id]
-            if node is not None and node.prev is None:
-                if all(
-                    pool_blocks[big_id * R + off].ref_cnt == 0
-                    and pool_blocks[big_id * R + off].prev_free_block is not None
-                    for off in range(R)
-                ):
-                    free_list.append(node)
-
-    def _install_free_hook(self) -> None:
-        """Wrap ``BlockPool.free_blocks`` to maintain the big-block LRU list.
-
-        When all R sub-blocks of a big block reach ``ref_cnt == 0`` and are
-        back in the upstream free queue, the big block is appended to the
-        **tail** (MRU end) of the free list.
-        """
-        original_free = self.pool.free_blocks
-        check_big_blocks_free = self._check_big_blocks_free
 
         def tracked_free_blocks(ordered_blocks: Iterable[KVCacheBlock]) -> None:
             blocks_list = list(ordered_blocks)
             original_free(blocks_list)
-            check_big_blocks_free(blocks_list)
+
+            checked: set[int] = set()
+            for blk in blocks_list:
+                big_id = blk.block_id // R
+                if big_id == 0 or big_id in checked:
+                    continue
+                checked.add(big_id)
+                node = nodes[big_id]
+                # Only add if not already in the free list (node.prev is None
+                # when not linked) and all siblings are free.
+                if node is not None and node.prev is None:
+                    if all(
+                        pool_blocks[big_id * R + off].ref_cnt == 0 for off in range(R)
+                    ):
+                        free_list.append(node)
 
         self.pool.free_blocks = tracked_free_blocks  # type: ignore[assignment]
 
@@ -626,7 +599,7 @@ class RBLNKVCacheManager(KVCacheManager):
             assert partial is not None
             # Compensate for the extra touch that super().allocate_slots()
             # applied to the z_blocks (they entered as computed blocks).
-            # allocate_for_request set ref_cnt=1, touch incremented to 2.
+            # _pop_big_block set ref_cnt=1, touch incremented to 2.
             # We want ref_cnt=1 (one ref for the request).
             for z_blocks in all_z_blocks:
                 self.block_pool.free_blocks(z_blocks)
