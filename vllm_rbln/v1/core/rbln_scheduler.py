@@ -18,9 +18,7 @@ from dataclasses import dataclass, field
 
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
-from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
@@ -34,8 +32,10 @@ import vllm_rbln.rbln_envs as envs
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.core.rbln_kv_cache_manager import (
     KVCacheCopyOp,
+    PartialBigBlockMatch,
     RBLNKVCacheManager,
-    SubBlockMatch,
+    get_sub_block_cache_single_spec,
+    resolve_sub_block_cache_layout,
 )
 
 logger = init_logger(__name__)
@@ -64,39 +64,58 @@ class RBLNScheduler(Scheduler):
 
         # Replace the upstream KVCacheManager with RBLNKVCacheManager
         # when sub-block prefix caching is enabled.
-        # Sub-block size equals the prefill chunk size (max_num_batched_tokens)
-        # so that each prefill does not span multiple blocks.
-        if sub_block_size is None and envs.VLLM_RBLN_SUB_BLOCK_CACHE:
-            sub_block_size = self.scheduler_config.max_num_batched_tokens
-        if (
-            self.cache_config.enable_prefix_caching
-            and sub_block_size
-            and RBLNKVCacheManager.can_use_sub_block_caching(
-                self.kv_cache_config, sub_block_size
+        big_block_size = envs.VLLM_RBLN_ATTN_BLOCK_SIZE
+        if sub_block_size is None:
+            sub_block_size = self.block_size
+        elif sub_block_size != self.block_size:
+            raise ValueError(
+                "sub_block_size must match --block-size. "
+                "Sub-block prefix caching uses --block-size as the logical "
+                "sub-block size."
             )
+
+        if not (
+            envs.VLLM_RBLN_SUB_BLOCK_CACHE and self.cache_config.enable_prefix_caching
         ):
-            hash_fn = get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
-            init_none_hash(hash_fn)
+            return
 
-            self.kv_cache_manager = RBLNKVCacheManager(
-                kv_cache_config=self.kv_cache_config,
-                max_model_len=self.max_model_len,
-                hash_block_size=self.block_size,
-                sub_block_size=sub_block_size,
-                hash_fn=hash_fn,
-                use_eagle=self.use_eagle,
-                log_stats=self.log_stats,
-                enable_kv_cache_events=self.enable_kv_cache_events,
-                dcp_world_size=self.dcp_world_size,
-                pcp_world_size=self.pcp_world_size,
-                metrics_collector=self.kv_metrics_collector,
-            )
+        layout = resolve_sub_block_cache_layout(
+            big_block_size=big_block_size,
+            sub_block_size=sub_block_size,
+        )
+        if layout is None:
+            return  # big == sub, no benefit
 
-            logger.info(
-                "Sub-block prefix caching enabled: block_size=%d, sub_block_size=%d",
-                self.block_size,
-                sub_block_size,
-            )
+        # Check KV cache spec eligibility.  Currently restricted to a
+        # single eligible non-encoder group because the runtime copy API
+        # copies all KV groups together.
+        if get_sub_block_cache_single_spec(self.kv_cache_config) is None:
+            if big_block_size > sub_block_size:
+                logger.warning(
+                    "Sub-block prefix caching requested but not applicable "
+                    "(check KV cache group count and spec types).",
+                )
+            return
+
+        self.kv_cache_manager = RBLNKVCacheManager(
+            kv_cache_config=self.kv_cache_config,
+            max_model_len=self.max_model_len,
+            layout=layout,
+            use_eagle=self.use_eagle,
+            log_stats=self.log_stats,
+            enable_kv_cache_events=self.enable_kv_cache_events,
+            dcp_world_size=self.dcp_world_size,
+            pcp_world_size=self.pcp_world_size,
+            metrics_collector=self.kv_metrics_collector,
+        )
+
+        logger.info(
+            "Sub-block prefix caching enabled: "
+            "big_block_size=%d, sub_block_size=%d, R=%d",
+            layout.big_block_size,
+            layout.sub_block_size,
+            layout.ratio,
+        )
 
     def schedule(self) -> RBLNSchedulerOutput:
         # Copied from vllm.v1.core.sched.Scheduler.schedule: https://github.com/vllm-project/vllm/blob/v0.18.0/vllm/v1/core/sched/scheduler.py#L338-L927
@@ -148,6 +167,12 @@ class RBLNScheduler(Scheduler):
         # would cause that trimmed request to be padded beyond its boundary.
         # spec_decode_cap propagates the tightest remaining_in_block constraint
         # to all subsequent requests so no request exceeds it.
+        #
+        # TODO(RBLN): with sub-block prefix caching active, self.block_size is
+        # the sub-block size but the attention kernel only cares about
+        # big-block boundaries.  Capping on big_block_size would be less
+        # conservative and likely let more spec-decode tokens through without
+        # breaking the kernel invariant.
         spec_decode_cap = self.block_size
 
         # First, schedule the RUNNING requests.
@@ -410,7 +435,7 @@ class RBLNScheduler(Scheduler):
             prefill_token_budget = self.max_num_scheduled_tokens
 
             step_skipped_waiting = create_request_queue(self.policy)
-            sub_block_match = None
+            partial_match = None
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
@@ -453,8 +478,8 @@ class RBLNScheduler(Scheduler):
                 num_external_computed_tokens = 0
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
-                sub_block_match = None
-                num_sub_block_tokens = 0
+                partial_match = None
+                num_partial_match_tokens = 0
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
@@ -462,6 +487,19 @@ class RBLNScheduler(Scheduler):
                     new_computed_blocks, num_new_local_computed_tokens = (
                         self.kv_cache_manager.get_computed_blocks(request)
                     )
+
+                    # NOTE(RBLN): Detect partial big-block match and fold its
+                    # token count into num_new_local_computed_tokens.  By the
+                    # time the forward pass runs, the copy op will have
+                    # populated the partial-match blocks' KV data, so from
+                    # here on out they behave like full-block local hits.
+                    partial_match, num_partial_match_tokens = (
+                        self._try_partial_big_block_match(
+                            request,
+                            num_new_local_computed_tokens,
+                        )
+                    )
+                    num_new_local_computed_tokens += num_partial_match_tokens
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -475,6 +513,11 @@ class RBLNScheduler(Scheduler):
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
+                            if partial_match is not None:
+                                self.kv_cache_manager.release_partial_match(
+                                    partial_match
+                                )
+                                partial_match = None
                             request_queue.pop_request()
                             step_skipped_waiting.prepend_request(request)
                             continue
@@ -487,24 +530,8 @@ class RBLNScheduler(Scheduler):
                         )
                         connector_prefix_cache_hits = num_external_computed_tokens
 
-                    # NOTE(RBLN): Arbitrate between sub-block match and KV connector.
-                    sub_block_match, num_sub_block_tokens = self._try_sub_block_match(
-                        request,
-                        num_new_local_computed_tokens,
-                        num_external_computed_tokens,
-                    )
-                    if num_sub_block_tokens > 0 and num_external_computed_tokens > 0:
-                        # Cancel the KV connector match in favor of the sub-block match
-                        request.num_external_computed_tokens = 0
-                        num_external_computed_tokens = 0
-                        load_kv_async = False
-                        connector_prefix_cache_hits = 0
-
-                    # Total computed tokens (local + external).
                     num_computed_tokens = (
-                        num_new_local_computed_tokens
-                        + num_sub_block_tokens
-                        + num_external_computed_tokens
+                        num_new_local_computed_tokens + num_external_computed_tokens
                     )
                     assert num_computed_tokens <= request.num_tokens
                 else:
@@ -608,9 +635,7 @@ class RBLNScheduler(Scheduler):
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     request.num_tokens - num_computed_tokens,
-                    num_new_computed_tokens=(
-                        num_new_local_computed_tokens + num_sub_block_tokens
-                    ),
+                    num_new_computed_tokens=num_new_local_computed_tokens,
                     new_computed_blocks=new_computed_blocks,
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
@@ -626,13 +651,16 @@ class RBLNScheduler(Scheduler):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    if partial_match is not None:
+                        self.kv_cache_manager.release_partial_match(partial_match)
+                        partial_match = None
                     break
 
-                # NOTE(RBLN): Apply sub-block match now that blocks are
-                # allocated (the destination block exists).
-                if sub_block_match is not None:
-                    self.kv_cache_manager.apply_sub_block_match(sub_block_match)
-                    sub_block_match = None
+                # NOTE(RBLN): Apply partial big-block match now that blocks
+                # are allocated (the destination blocks exist).
+                if partial_match is not None:
+                    self.kv_cache_manager.apply_partial_match(partial_match)
+                    partial_match = None
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -738,11 +766,11 @@ class RBLNScheduler(Scheduler):
                 # NOTE(RBLN): we restrict the prefill batch size to 1 for now.
                 break
 
-            # NOTE(RBLN): Release any un-applied sub-block match from a
+            # NOTE(RBLN): Release any un-applied partial match from a
             # break path (budget exhausted, allocation failure, etc.).
-            if sub_block_match is not None:
+            if partial_match is not None:
                 assert isinstance(self.kv_cache_manager, RBLNKVCacheManager)
-                self.kv_cache_manager.release_sub_block_match(sub_block_match)
+                self.kv_cache_manager.release_partial_match(partial_match)
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_waiting:
@@ -764,8 +792,8 @@ class RBLNScheduler(Scheduler):
         # NOTE(RBLN): All allocate_slots calls above used delay_cache_blocks=True
         # so that scheduling decisions (spec_decode_cap trimming, prefill kicking
         # out running decodes) can adjust token counts without needing to undo
-        # premature caching. Now that scheduling is finalized, cache blocks and
-        # schedule sub-block indexing for all scheduled requests.
+        # premature caching. Now that scheduling is finalized, cache blocks for
+        # all scheduled requests.
         for req in itertools.chain(
             scheduled_running_reqs, scheduled_new_reqs, scheduled_resumed_reqs
         ):
@@ -778,8 +806,6 @@ class RBLNScheduler(Scheduler):
                     req.num_tokens,
                 ),
             )
-            if isinstance(self.kv_cache_manager, RBLNKVCacheManager):
-                self.kv_cache_manager.schedule_sub_block_indexing(req)
 
         # Get the longest common prefix among all requests in the running queue.
         # This can be potentially used for cascade attention.
@@ -886,43 +912,34 @@ class RBLNScheduler(Scheduler):
         assert isinstance(scheduler_output, RBLNSchedulerOutput)
         result = super().update_from_output(scheduler_output, model_runner_output)
 
-        if isinstance(self.kv_cache_manager, RBLNKVCacheManager):
-            # Now that execute_model has written KV data and
-            # super().update_from_output() has updated num_computed_tokens
-            # (and freed finished requests), index sub-blocks for the
-            # remaining running requests and release copy-op source refs.
-            self.kv_cache_manager.do_pending_indexing()
-            if scheduler_output.kv_cache_copy_ops:
-                self.kv_cache_manager.release_copy_ops(
-                    scheduler_output.kv_cache_copy_ops
-                )
+        if (
+            isinstance(self.kv_cache_manager, RBLNKVCacheManager)
+            and scheduler_output.kv_cache_copy_ops
+        ):
+            # Release source-block refs from copy ops now that the model
+            # runner has finished executing the copies.
+            self.kv_cache_manager.release_copy_ops(scheduler_output.kv_cache_copy_ops)
 
         return result
 
-    def _try_sub_block_match(
+    def _try_partial_big_block_match(
         self,
         request: Request,
         num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-    ) -> tuple[SubBlockMatch | None, int]:
-        """Discover a sub-block match and arbitrate against a KV connector.
+    ) -> tuple[PartialBigBlockMatch | None, int]:
+        """Detect a partial big-block match after full-block cache hits.
 
         Returns ``(match, extra_tokens)``.
         When *match* is not ``None`` the caller must later pass it to
-        ``kv_cache_manager.apply_sub_block_match`` or
-        ``kv_cache_manager.release_sub_block_match``.
+        ``kv_cache_manager.apply_partial_match`` or
+        ``kv_cache_manager.release_partial_match``.
         """
         if not isinstance(self.kv_cache_manager, RBLNKVCacheManager):
             return None, 0
 
-        match = self.kv_cache_manager.get_computed_blocks_sub_block(
+        match = self.kv_cache_manager.get_partial_big_block_match(
             request, num_local_computed_tokens
         )
-        if match is not None and match.num_tokens >= num_external_computed_tokens:
-            # sub-block wins on ties (local copy is cheaper than remote load)
-            return match, match.num_tokens
-
-        # Connector provides better coverage, or no sub-block match at all.
         if match is not None:
-            self.kv_cache_manager.release_sub_block_match(match)
+            return match, match.num_tokens
         return None, 0

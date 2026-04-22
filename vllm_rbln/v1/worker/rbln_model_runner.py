@@ -70,6 +70,11 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 
+from vllm_rbln.v1.core.rbln_kv_cache_manager import (
+    get_sub_block_cache_candidate_specs,
+    get_sub_block_cache_single_spec,
+    resolve_sub_block_cache_layout,
+)
 from vllm_rbln.v1.core.rbln_scheduler import RBLNSchedulerOutput
 
 if TYPE_CHECKING:
@@ -324,6 +329,10 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         # indexes: [kv_cache_group_id][attn_group]
         self.attn_groups: list[list[AttentionGroup]] = []
         # self.kv_cache_config: KVCacheConfig
+        # Sub-block prefix caching: set in initialize_kv_cache
+        self._big_block_ratio: int = 1
+        self._sub_block_size: int = 0
+        self._big_block_size: int = 0
 
         # mm_hash ->  encoder_output
         self.encoder_cache: dict[str, torch.Tensor] = {}
@@ -1358,6 +1367,17 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                     total_num_scheduled_tokens:total_num_scheduled_tokens
                 ].fill_(-1)
                 blk_table_tensor[num_reqs:total_num_scheduled_tokens].fill_(-1)
+
+                # NOTE(RBLN): Compress sub-block IDs to big-block IDs for
+                # the attention kernel when sub-block caching is active.
+                # Invariant: every R consecutive sub-block IDs in the block
+                # table belong to the same big block (guaranteed by
+                # BigBlockPool's contiguous allocation), so taking every
+                # R-th entry and dividing by R yields the correct big-block
+                # ID sequence.
+                if self._big_block_ratio > 1:
+                    R = self._big_block_ratio
+                    blk_table_tensor = blk_table_tensor[:, ::R] // R
 
             common_attn_metadata = CommonAttentionMetadata(
                 query_start_loc=query_start_loc,
@@ -2663,16 +2683,68 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         self,
         copy_ops: "list[KVCacheCopyOp]",
     ) -> None:
+        group_ids = {op.group_id for op in copy_ops}
+        if any(group_id != 0 for group_id in group_ids):
+            raise RuntimeError(
+                "Hybrid sub-block prefix caching is not supported. "
+                "runtime._copy_kv_cache copies all KV cache groups together. "
+                "Per-group runtime copy support is required before enabling "
+                "hybrid sub-block copy ops."
+            )
+
+        # Copy ops use sub-block IDs. The source trailing sub-blocks are
+        # guaranteed contiguous from offset 0 within one big block (validated
+        # by _resolve_big_block_consistency). Destination sub-blocks are also
+        # contiguous from offset 0 (freshly allocated by BigBlockPool).
+        # This allows batching into a single _copy_kv_cache call per big-block
+        # pair: _copy_kv_cache(src_big, dst_big, num_tokens_to_copy).
+        R = self._big_block_ratio
+        S = self._sub_block_size
         if self.model_config.enforce_eager or not envs.VLLM_RBLN_COMPILE_MODEL:
             for op in copy_ops:
+                src_big = op.src_block_id // R
+                src_off = (op.src_block_id % R) * S
+                dst_big = op.dst_block_id // R
+                dst_off = (op.dst_block_id % R) * S
                 for kv_cache in self.kv_caches:
-                    kv_cache[:, op.dst_block_id, :, :, : op.num_tokens, :] = kv_cache[
-                        :, op.src_block_id, :, :, : op.num_tokens, :
+                    kv_cache[:, dst_big, :, :, dst_off : dst_off + S, :] = kv_cache[
+                        :, src_big, :, :, src_off : src_off + S, :
                     ]
         else:
             runtime = self.runtime_holder[0]
-            for op in copy_ops:
-                runtime._copy_kv_cache(op.src_block_id, op.dst_block_id, op.num_tokens)
+            # Group consecutive ops that share the same (src_big, dst_big).
+            # Invariant: each group starts at offset 0 within its big block
+            # (guaranteed by _resolve_big_block_consistency and BigBlockPool
+            # allocation), so _copy_kv_cache(src, dst, N) copies from the
+            # start of both big blocks.
+            i = 0
+            while i < len(copy_ops):
+                op = copy_ops[i]
+                src_big = op.src_block_id // R
+                dst_big = op.dst_block_id // R
+                assert op.src_block_id == src_big * R, (
+                    f"First copy op in group must start at offset 0 "
+                    f"within its big block, got src_block_id="
+                    f"{op.src_block_id} (offset {op.src_block_id % R})"
+                )
+                assert op.dst_block_id == dst_big * R, (
+                    f"First copy op in group must start at offset 0 "
+                    f"within its big block, got dst_block_id="
+                    f"{op.dst_block_id} (offset {op.dst_block_id % R})"
+                )
+                # Count consecutive ops in the same big-block pair.
+                j = i + 1
+                while j < len(copy_ops):
+                    if (
+                        copy_ops[j].src_block_id // R == src_big
+                        and copy_ops[j].dst_block_id // R == dst_big
+                    ):
+                        j += 1
+                    else:
+                        break
+                num_tokens = (j - i) * S
+                runtime._copy_kv_cache(src_big, dst_big, num_tokens)
+                i = j
 
     @torch.inference_mode()
     def execute_model(
@@ -4106,10 +4178,29 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                 num_blocks = raw_tensor.numel() // kv_cache_spec.page_size_bytes
                 if isinstance(kv_cache_spec, AttentionSpec):
                     has_attn = True
-                    num_blocks_per_kv_block = (
-                        kv_cache_spec.block_size // kernel_block_size
-                    )
-                    kernel_num_blocks = num_blocks * num_blocks_per_kv_block
+                    if kernel_block_size > kv_cache_spec.block_size:
+                        # Merge case: multiple sub-blocks → one kernel block
+                        assert kernel_block_size % kv_cache_spec.block_size == 0
+                        kv_blocks_per_kernel_block = (
+                            kernel_block_size // kv_cache_spec.block_size
+                        )
+                        # Required for raw_tensor.view(shape) below to succeed:
+                        # total bytes must divide evenly into kernel blocks.
+                        assert num_blocks % kv_blocks_per_kernel_block == 0, (
+                            f"num_blocks={num_blocks} is not a multiple of "
+                            f"kv_blocks_per_kernel_block="
+                            f"{kv_blocks_per_kernel_block}. "
+                            f"initialize_kv_cache must round kv_cache_config."
+                            f"num_blocks down to a multiple of R before "
+                            f"reshaping."
+                        )
+                        kernel_num_blocks = num_blocks // kv_blocks_per_kernel_block
+                    else:
+                        # Standard / split case
+                        num_blocks_per_kv_block = (
+                            kv_cache_spec.block_size // kernel_block_size
+                        )
+                        kernel_num_blocks = num_blocks * num_blocks_per_kv_block
 
                     kv_cache_shape = attn_backend.get_kv_cache_shape(
                         kernel_num_blocks,
@@ -4269,35 +4360,98 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             kv_cache_config: Configuration for the KV cache, including the KV
             cache size of each layer
         """
-        if envs.VLLM_RBLN_SUB_BLOCK_CACHE and (
-            len(kv_cache_config.kv_cache_groups) > 1
-        ):
-            raise NotImplementedError(
-                "Sub-block prefix caching does not support "
-                "multi-group KV caches yet.  "
-                "Set VLLM_RBLN_SUB_BLOCK_CACHE=false to disable."
-            )
-
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
         self.may_add_encoder_only_layers_to_kv_cache_config()
         self.maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
         self.initialize_attn_backend(kv_cache_config)
-        # The kernel block size for all KV cache groups. For example, if
-        # kv_cache_manager uses block_size 256 for a given group,
-        # but the attention backends for that group only supports block_size 64,
-        # we will return kernel_block_size 64 and split the 256-token-block to
-        # 4 blocks with 64 tokens each.
+
         kernel_block_sizes = self._prepare_kernel_block_sizes(kv_cache_config)
-        self.kernel_block_sizes = kernel_block_sizes
 
-        # create metadata builders
-        self.initialize_metadata_builders(kv_cache_config, kernel_block_sizes)
+        # NOTE(RBLN): Determine big-block / sub-block ratio.
+        # When sub-block prefix caching is active, the KV cache manager
+        # allocates at sub-block granularity (block_size = sub_block_size)
+        # but the attention kernel operates on big blocks.
+        big_block_size = int(envs.VLLM_RBLN_ATTN_BLOCK_SIZE)
+        sub_block_size = self.vllm_config.cache_config.block_size
+        layout = resolve_sub_block_cache_layout(
+            big_block_size=big_block_size,
+            sub_block_size=sub_block_size,
+        )
+        sub_block_cache_requested = (
+            layout is not None
+            and envs.VLLM_RBLN_SUB_BLOCK_CACHE
+            and self.vllm_config.cache_config.enable_prefix_caching
+        )
+        sub_block_cache_active = False
+        if sub_block_cache_requested:
+            candidate_specs = get_sub_block_cache_candidate_specs(kv_cache_config)
+            if candidate_specs is not None and len(candidate_specs) > 1:
+                # The runtime copy API currently copies all KV groups
+                # together.  Multi-group requires a per-group copy primitive.
+                raise ValueError(
+                    "Sub-block prefix caching with multiple KV cache groups "
+                    "is not yet supported by the model runner. The runtime "
+                    "copy API needs a per-group copy primitive."
+                )
+            sub_block_cache_active = (
+                get_sub_block_cache_single_spec(kv_cache_config) is not None
+            )
+        if sub_block_cache_active:
+            assert layout is not None
+            self._big_block_ratio = layout.ratio
+            self._sub_block_size = layout.sub_block_size
+            self._big_block_size = layout.big_block_size
+            # Override kernel_block_sizes for attention groups: use big_block_size
+            # so metadata builders and KV cache tensors use big-block shape.
+            attn_kernel_block_sizes = [layout.big_block_size] * len(kernel_block_sizes)
 
-        # Reinitialize need to after initialize_attn_backend
+            # NOTE(RBLN): Upstream computes num_blocks (sub-blocks) from
+            # available memory without awareness of R. The big-block reshape
+            # in _reshape_kv_cache_tensors does raw_tensor.view(shape) which
+            # requires an exact numel match, so num_blocks must be a multiple
+            # of R. Round down here and shrink kv_cache_tensors sizes in the
+            # same proportion (tensor.size is page_size * num_blocks upstream).
+            R = layout.ratio
+            old_num_blocks = kv_cache_config.num_blocks
+            new_num_blocks = (old_num_blocks // R) * R
+            if new_num_blocks != old_num_blocks:
+                logger.info(
+                    "Rounding kv_cache_config.num_blocks from %d to %d "
+                    "(multiple of big-block ratio R=%d) for big-block "
+                    "reshape compatibility.",
+                    old_num_blocks,
+                    new_num_blocks,
+                    R,
+                )
+                kv_cache_config.num_blocks = new_num_blocks
+                for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
+                    assert kv_cache_tensor.size % old_num_blocks == 0, (
+                        f"kv_cache_tensor.size={kv_cache_tensor.size} is not "
+                        f"a multiple of num_blocks={old_num_blocks}"
+                    )
+                    page_size = kv_cache_tensor.size // old_num_blocks
+                    kv_cache_tensor.size = page_size * new_num_blocks
+        else:
+            self._big_block_ratio = 1
+            self._sub_block_size = sub_block_size
+            self._big_block_size = sub_block_size
+            attn_kernel_block_sizes = kernel_block_sizes
+
+        self.kernel_block_sizes = attn_kernel_block_sizes
+
+        # Metadata builders see big_block_size for correct partition calculation.
+        self.initialize_metadata_builders(kv_cache_config, attn_kernel_block_sizes)
+
+        # BlockTable uses sub_block_size (kernel_block_sizes before override)
+        # so that slot_mapping and block-ID bookkeeping work at sub-block
+        # granularity.  Block table compression to big-block IDs is done
+        # later in the metadata building loop.
         self.may_reinitialize_input_batch(kv_cache_config, kernel_block_sizes)
+
+        # KV cache tensors are reshaped to big-block shape.
         kv_caches = self.initialize_kv_cache_tensors(
-            kv_cache_config, kernel_block_sizes
+            kv_cache_config, attn_kernel_block_sizes
         )
 
         if self.use_eagle():
@@ -4331,8 +4485,22 @@ class RBLNModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                     "does not return the softmax lse for decode."
                 )
 
-        self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
+        # Report big-block count so that the metadata builder computes
+        # correct max_seq_len = num_gpu_blocks * partition_len.
+        R = self._big_block_ratio
+        self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks // R
         self.cache_config.num_cpu_blocks = 0
+
+        if self.cache_config.num_gpu_blocks == 0:
+            raise ValueError(
+                f"Not enough KV cache blocks for the attention kernel. "
+                f"num_blocks={kv_cache_config.num_blocks}, "
+                f"big_block_ratio={R} "
+                f"(big_block_size={self._big_block_size}, "
+                f"sub_block_size={self._sub_block_size}). "
+                f"Increase available memory or decrease "
+                f"VLLM_RBLN_ATTN_BLOCK_SIZE."
+            )
 
     def may_add_encoder_only_layers_to_kv_cache_config(self) -> None:
         """

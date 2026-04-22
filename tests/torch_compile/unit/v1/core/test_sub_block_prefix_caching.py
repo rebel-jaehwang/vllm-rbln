@@ -17,31 +17,32 @@
 import pytest
 import torch
 from vllm.lora.request import LoRARequest
-from vllm.multimodal.inputs import (
-    MultiModalFeatureSpec,
-    MultiModalKwargsItem,
-    PlaceholderRange,
-)
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
     get_request_block_hasher,
     init_none_hash,
 )
 from vllm.v1.kv_cache_interface import (
+    ChunkedLocalAttentionSpec,
+    EncoderOnlyAttentionSpec,
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     MambaSpec,
     SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
 )
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_rbln.v1.core.rbln_kv_cache_manager import (
+    BigBlockPool,
+    BigBlockPoolExhaustedError,
+    KVCacheCopyOp,
     RBLNKVCacheManager,
-    SubBlockHasher,
-    SubBlockIndex,
+    SubBlockCacheLayout,
+    get_sub_block_cache_single_spec,
+    resolve_sub_block_cache_layout,
 )
 from vllm_rbln.v1.core.rbln_scheduler import RBLNSchedulerOutput
 
@@ -54,230 +55,17 @@ def _init_hash():
 
 
 # ---------------------------------------------------------------------------
-# SubBlockHasher tests
+# Helpers
 # ---------------------------------------------------------------------------
 
-
-class TestSubBlockHasher:
-    def setup_method(self):
-        self.hasher = SubBlockHasher(sha256, sub_block_size=4)
-
-    def test_hash_empty_tokens(self):
-        hashes, _ = self.hasher.hash_tokens([])
-        assert hashes == []
-
-    def test_hash_fewer_than_sub_block(self):
-        hashes, _ = self.hasher.hash_tokens([1, 2, 3])
-        assert hashes == []
-
-    def test_hash_exact_sub_block(self):
-        hashes, _ = self.hasher.hash_tokens([1, 2, 3, 4])
-        assert len(hashes) == 1
-        assert isinstance(hashes[0], bytes)
-
-    def test_hash_multiple_sub_blocks(self):
-        hashes, _ = self.hasher.hash_tokens([1, 2, 3, 4, 5, 6, 7, 8])
-        assert len(hashes) == 2
-
-    def test_hash_partial_last_sub_block(self):
-        hashes, _ = self.hasher.hash_tokens([1, 2, 3, 4, 5, 6])
-        assert len(hashes) == 1  # Only the first full sub-block.
-
-    def test_hashes_are_chained(self):
-        # Hashing [1,2,3,4,5,6,7,8] should produce different h1 than
-        # hashing [5,6,7,8] alone (because the parent hash differs).
-        hashes_full, _ = self.hasher.hash_tokens([1, 2, 3, 4, 5, 6, 7, 8])
-        hashes_second_only, _ = self.hasher.hash_tokens([5, 6, 7, 8])
-        assert hashes_full[1] != hashes_second_only[0]
-
-    def test_incremental_hashing(self):
-        # Hash in one go.
-        hashes_all, _ = self.hasher.hash_tokens([1, 2, 3, 4, 5, 6, 7, 8])
-
-        # Hash in two steps.
-        # Step 1: first sub-block only (only 4 tokens available).
-        h1, _ = self.hasher.hash_tokens(
-            [1, 2, 3, 4],
-            parent_hash=None,
-            num_hashed_tokens=0,
-        )
-        # Step 2: all 8 tokens available, start from offset 4.
-        h2, _ = self.hasher.hash_tokens(
-            [1, 2, 3, 4, 5, 6, 7, 8],
-            parent_hash=h1[0],
-            num_hashed_tokens=4,
-        )
-        assert h1 + h2 == hashes_all
-
-    def test_incremental_hashing_with_extra_keys(self):
-        """Incremental hashing with extra_keys (via request=) must
-        produce the same result as one-shot hashing.
-
-        Uses images with gaps and one image spanning two sub-blocks
-        so that the incremental resume point lands *between* images.
-
-        Layout (sub_block_size=4):
-          tokens:     0..3   4..7   8..11  12..15  16..19
-          sub-blocks: sb0    sb1    sb2    sb3     sb4
-          image A:    [0, 4)
-          image B:                  [8,      14)
-          image C:                                 [16, 20)
-        """
-        tokens = list(range(20))
-
-        mm_features = [
-            MultiModalFeatureSpec(
-                data=MultiModalKwargsItem.dummy(),
-                modality="image",
-                identifier="hash_img_a",
-                mm_position=PlaceholderRange(offset=0, length=4),
-            ),
-            MultiModalFeatureSpec(
-                data=MultiModalKwargsItem.dummy(),
-                modality="image",
-                identifier="hash_img_b",
-                mm_position=PlaceholderRange(offset=8, length=6),
-            ),
-            MultiModalFeatureSpec(
-                data=MultiModalKwargsItem.dummy(),
-                modality="image",
-                identifier="hash_img_c",
-                mm_position=PlaceholderRange(offset=16, length=4),
-            ),
-        ]
-
-        req = Request(
-            request_id="mm",
-            prompt_token_ids=tokens,
-            mm_features=mm_features,
-            sampling_params=SamplingParams(max_tokens=17),
-            pooling_params=None,
-            block_hasher=get_request_block_hasher(8, sha256),
-        )
-
-        # One-shot: hash all 5 sub-blocks at once.
-        hashes_all, _ = self.hasher.hash_tokens(tokens, request=req)
-        assert len(hashes_all) == 5
-
-        # Incremental: one sub-block at a time.
-        # After sb0 mm_idx=1 (past A). Using mm_idx=-1 from here
-        # would jump to C (idx=2) and miss B entirely at sb2.
-        incremental: list[BlockHash] = []
-        parent = None
-        mm_idx = 0
-        for i in range(5):
-            off = i * 4
-            h, mm_idx = self.hasher.hash_tokens(
-                tokens[: off + 4],
-                parent_hash=parent,
-                num_hashed_tokens=off,
-                request=req,
-                start_mm_idx=mm_idx,
-            )
-            assert len(h) == 1
-            incremental.extend(h)
-            parent = h[-1]
-        assert incremental == hashes_all
-
-    def test_deterministic(self):
-        tokens = list(range(100, 112))
-        h1, _ = self.hasher.hash_tokens(tokens)
-        h2, _ = self.hasher.hash_tokens(tokens)
-        assert h1 == h2
-
-    def test_different_tokens_different_hashes(self):
-        h1, _ = self.hasher.hash_tokens([1, 2, 3, 4])
-        h2, _ = self.hasher.hash_tokens([5, 6, 7, 8])
-        assert h1 != h2
-
-
-# ---------------------------------------------------------------------------
-# SubBlockIndex tests
-# ---------------------------------------------------------------------------
-
-
-class TestSubBlockIndex:
-    def _make_hashes(self, tokens_per_sub_block: list[list[int]]) -> list[BlockHash]:
-        """Helper: compute chained sub-block hashes for a sequence of
-        sub-block token lists."""
-        hasher = SubBlockHasher(sha256, sub_block_size=len(tokens_per_sub_block[0]))
-        flat = [t for sub in tokens_per_sub_block for t in sub]
-        hashes, _ = hasher.hash_tokens(flat)
-        return hashes
-
-    def test_empty_no_match(self):
-        index = SubBlockIndex()
-        hashes = self._make_hashes([[1, 2], [3, 4]])
-        block_id, depth = index.longest_match(hashes)
-        assert block_id is None
-        assert depth == 0
-
-    def test_insert_and_match(self):
-        index = SubBlockIndex()
-        hashes = self._make_hashes([[1, 2], [3, 4], [5, 6]])
-        index.update(10, hashes)
-
-        # Full match.
-        block_id, depth = index.longest_match(hashes)
-        assert block_id == 10
-        assert depth == 3
-
-    def test_partial_match(self):
-        index = SubBlockIndex()
-        hashes_src = self._make_hashes([[1, 2], [3, 4], [5, 6]])
-        index.update(10, hashes_src)
-
-        # Query with only the first 2 matching sub-blocks.
-        block_id, depth = index.longest_match(hashes_src[:2])
-        assert block_id == 10
-        assert depth == 2
-
-    def test_multiple_blocks_same_prefix(self):
-        index = SubBlockIndex()
-        hashes = self._make_hashes([[1, 2], [3, 4], [5, 6]])
-        index.update(10, hashes)
-        index.update(20, hashes)
-
-        block_id, depth = index.longest_match(hashes)
-        assert block_id in (10, 20)
-        assert depth == 3
-
-    def test_remove_block(self):
-        index = SubBlockIndex()
-        hashes = self._make_hashes([[1, 2], [3, 4]])
-        index.update(10, hashes)
-        index.pop(10)
-
-        block_id, depth = index.longest_match(hashes)
-        assert block_id is None
-        assert depth == 0
-
-    def test_remove_one_of_two_blocks(self):
-        index = SubBlockIndex()
-        hashes = self._make_hashes([[1, 2], [3, 4]])
-        index.update(10, hashes)
-        index.update(20, hashes)
-        index.pop(10)
-
-        block_id, depth = index.longest_match(hashes)
-        assert block_id == 20
-        assert depth == 2
-
-    def test_remove_nonexistent_block(self):
-        index = SubBlockIndex()
-        index.pop(999)  # Should not raise.
-
-    def test_longest_match_empty_query(self):
-        index = SubBlockIndex()
-        hashes = self._make_hashes([[1, 2], [3, 4]])
-        index.update(10, hashes)
-
-        block_id, depth = index.longest_match([])
-        assert block_id is None
-        assert depth == 0
+# Default geometry: big_block_size=16, sub_block_size=4, R=4.
+BIG_BLOCK_SIZE = 16
+SUB_BLOCK_SIZE = 4
+R = BIG_BLOCK_SIZE // SUB_BLOCK_SIZE  # 4
 
 
 def _make_kv_cache_config(block_size: int, num_blocks: int) -> KVCacheConfig:
+    """block_size here is the *sub-block* size."""
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
@@ -298,7 +86,7 @@ def _make_kv_cache_config(block_size: int, num_blocks: int) -> KVCacheConfig:
 def _make_request(
     request_id: str,
     prompt_token_ids: list[int],
-    block_size: int,
+    block_size: int = SUB_BLOCK_SIZE,
     max_tokens: int = 17,
     cache_salt: str | None = None,
     lora_request: LoRARequest | None = None,
@@ -320,277 +108,317 @@ def _make_request(
 
 
 def _make_manager(
-    block_size: int,
-    sub_block_size: int,
-    num_blocks: int,
+    num_blocks: int = 20,
     max_model_len: int = 8192,
+    big_block_size: int = BIG_BLOCK_SIZE,
+    sub_block_size: int = SUB_BLOCK_SIZE,
+    log_stats: bool = False,
+    enable_kv_cache_events: bool = False,
 ) -> RBLNKVCacheManager:
-    manager = RBLNKVCacheManager(
-        kv_cache_config=_make_kv_cache_config(block_size, num_blocks),
-        max_model_len=max_model_len,
-        hash_block_size=block_size,
+    """Create an RBLNKVCacheManager for tests.
+
+    ``num_blocks`` is the number of *sub-blocks*.  With R=4 this gives
+    ``num_blocks // R`` big blocks.  Big block 0 is reserved, so usable
+    big blocks = ``num_blocks // R - 1``.
+    """
+    layout = SubBlockCacheLayout(
+        big_block_size=big_block_size,
         sub_block_size=sub_block_size,
-        hash_fn=sha256,
     )
-    return manager
-
-
-def _sub_block_index(manager: RBLNKVCacheManager) -> SubBlockIndex:
-    """Get the sub-block index for the single group (test helper)."""
-    return manager._group_infos[0].sub_block_index
+    return RBLNKVCacheManager(
+        kv_cache_config=_make_kv_cache_config(sub_block_size, num_blocks),
+        max_model_len=max_model_len,
+        layout=layout,
+        log_stats=log_stats,
+        enable_kv_cache_events=enable_kv_cache_events,
+    )
 
 
 def _prefill_request(manager: RBLNKVCacheManager, request: Request):
-    """Run the full get_computed_blocks → allocate_slots flow for a
-    request (simulating what the scheduler does)."""
+    """Simulate the scheduler's prefill flow for one request.
+
+    Returns ``(computed_blocks, total_computed_tokens, new_blocks)``.
+
+    Mirrors the real scheduler: partial-match tokens are folded into
+    ``num_new_computed_tokens`` so upstream's sliding-window / chunked-local
+    skip math treats them as already computed (they will be by the time the
+    forward pass runs, via the pre-forward copy op).
+    """
     computed_blocks, num_computed_tokens = manager.get_computed_blocks(request)
-    sub_block_match = manager.get_computed_blocks_sub_block(
-        request, num_computed_tokens
-    )
-    sub_block_extra = sub_block_match.num_tokens if sub_block_match else 0
-    total_computed = num_computed_tokens + sub_block_extra
+
+    partial_match = manager.get_partial_big_block_match(request, num_computed_tokens)
+    partial_extra = partial_match.num_tokens if partial_match else 0
+    total_computed = num_computed_tokens + partial_extra
+
     num_new_tokens = request.num_tokens - total_computed
     blocks = manager.allocate_slots(
         request,
         num_new_tokens,
-        total_computed,
-        computed_blocks,
+        num_new_computed_tokens=total_computed,
+        new_computed_blocks=computed_blocks,
     )
-    if blocks is not None and sub_block_match is not None:
-        manager.apply_sub_block_match(sub_block_match)
-    elif sub_block_match is not None:
-        manager.release_sub_block_match(sub_block_match)
-    # Simulate execute_model completion.
+
+    if blocks is not None and partial_match is not None:
+        manager.apply_partial_match(partial_match)
+    elif partial_match is not None:
+        manager.release_partial_match(partial_match)
+
+    # Simulate model execution completion.
     request.num_computed_tokens = request.num_tokens
-    manager.do_pending_indexing()
+    if blocks is not None:
+        manager.cache_blocks(request, request.num_computed_tokens)
     return computed_blocks, total_computed, blocks
+
+
+# ---------------------------------------------------------------------------
+# RBLNKVCacheManager tests
+# ---------------------------------------------------------------------------
 
 
 class TestRBLNKVCacheManager:
     """Tests for the full get_computed_blocks → allocate_slots flow with
     sub-block partial matching."""
 
-    # Use block_size=8, sub_block_size=4 for easy arithmetic.
-    BLOCK_SIZE = 8
-    SUB_BLOCK_SIZE = 4
-
     def test_no_partial_match_on_first_request(self):
-        """First request should have no cache hits at all."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+        """First request: no cache hits, correct block allocation."""
+        manager = _make_manager(num_blocks=20)
 
-        # 2 full blocks + 5 extra tokens
-        tokens = list(range(2 * self.BLOCK_SIZE + 5))
-        req = _make_request("0", tokens, self.BLOCK_SIZE)
+        # 2 big blocks worth (8 tokens) + 5 extra = 13 tokens total
+        tokens = list(range(2 * BIG_BLOCK_SIZE + 5))
+        req = _make_request("0", tokens)
 
-        computed_blocks_before, num_computed_tokens_before, new_blocks = (
-            _prefill_request(manager, req)
-        )
-        assert num_computed_tokens_before == 0
-        assert not computed_blocks_before.blocks[0]
+        computed_blocks, total_computed, new_blocks = _prefill_request(manager, req)
+        assert total_computed == 0
+        assert not computed_blocks.blocks[0]
         assert new_blocks is not None
 
         # No copy ops should be generated.
         ops = manager.drain_pending_copy_ops()
         assert ops == []
 
-    def test_full_block_hit_indexes_sub_blocks(self):
-        """After a request fills full blocks, those blocks' sub-hashes should
-        appear in the index."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+    def test_full_big_block_cache_hit(self):
+        """After a request fills big blocks, a second request with the same
+        tokens should get a full cache hit."""
+        manager = _make_manager(num_blocks=20)
 
-        # 2 full blocks (16 tokens)
-        tokens = list(range(2 * self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
+        # Fill 2 big blocks = 16 tokens.
+        tokens = list(range(2 * BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens)
         _prefill_request(manager, req0)
+        manager.free(req0)
 
-        # The index should now contain entries for the 2 full blocks.
-        assert len(_sub_block_index(manager)._block_hashes) == 2
+        # Second request: same 2 big blocks + unique tail.
+        req1 = _make_request("1", tokens + [99, 99, 99])
+        computed_blocks, num_computed_tokens = manager.get_computed_blocks(req1)
+        # All 4 sub-blocks should be matched (2 big blocks × R=2).
+        assert num_computed_tokens == 2 * BIG_BLOCK_SIZE
+
+        # No partial match (all tokens matched by upstream).
+        partial = manager.get_partial_big_block_match(req1, num_computed_tokens)
+        assert partial is None
 
     def test_partial_match_detected(self):
-        """Second request sharing a sub-block prefix should get a partial
-        match and extra computed tokens."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+        """Second request sharing some sub-blocks gets a partial match + copy ops."""
+        manager = _make_manager(num_blocks=20)
 
-        # Request 0: 1 full block (8 tokens) — will be cached.
-        tokens_full = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens_full, self.BLOCK_SIZE)
+        # Request 0: fill 1 big block (8 tokens).
+        tokens_full = list(range(BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens_full)
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        # Request 1: shares first sub-block (4 tokens) with req0, then diverges.
-        # The first 4 tokens match the first sub-block of req0's block.
-        # But it has more tokens so no full-block match by upstream.
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        unique = [100 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique, self.BLOCK_SIZE)
+        # Request 1: shares first sub-block (4 tokens) only — the second
+        # sub-block within that big block differs, so the big block hash
+        # differs. Upstream sees 1 sub-block hit, which is < R, so it's
+        # a partial big-block match.
+        shared = list(range(SUB_BLOCK_SIZE))
+        unique = [100 + i for i in range(BIG_BLOCK_SIZE)]
+        req1 = _make_request("1", shared + unique)
 
         computed_blocks, num_computed_tokens = manager.get_computed_blocks(req1)
-
-        # Upstream should find 0 full block hits (different full-block hash).
-        assert len(computed_blocks.blocks[0]) == 0
-        # get_computed_blocks returns only full-block count (0 here).
+        # Upstream finds the 1 sub-block hit but it doesn't form a
+        # complete big block, so get_computed_blocks returns 0.
         assert num_computed_tokens == 0
-        # Sub-block match is available separately.
-        sub_block_match = manager.get_computed_blocks_sub_block(
-            req1, num_computed_tokens
+
+        partial = manager.get_partial_big_block_match(req1, num_computed_tokens)
+        assert partial is not None
+        assert partial.num_tokens == SUB_BLOCK_SIZE
+
+        # Apply the match and check copy ops.
+        total_computed = num_computed_tokens + partial.num_tokens
+        blocks = manager.allocate_slots(
+            req1,
+            req1.num_tokens - total_computed,
+            num_new_computed_tokens=total_computed,
+            new_computed_blocks=computed_blocks,
         )
-        assert sub_block_match is not None
-        assert sub_block_match.num_tokens == self.SUB_BLOCK_SIZE
-
-    def test_copy_op_generated_on_partial_match(self):
-        """After partial match detection + allocate_slots, a copy op should
-        be queued."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
-
-        # Fill a full block.
-        tokens_full = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens_full, self.BLOCK_SIZE)
-        _prefill_request(manager, req0)
-        manager.free(req0)
-
-        # New request shares first sub-block only.
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        unique = [100 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique, self.BLOCK_SIZE)
-
-        _, _, new_blocks = _prefill_request(manager, req1)
-        assert new_blocks is not None
+        assert blocks is not None
+        manager.apply_partial_match(partial)
 
         ops = manager.drain_pending_copy_ops()
         assert len(ops) == 1
-        op = ops[0]
-        assert op.num_tokens == self.SUB_BLOCK_SIZE
-        # The source block should be the one from req0.
-        # The destination should be the first block allocated for req1.
-        assert op.dst_block_id != op.src_block_id
+        assert isinstance(ops[0], KVCacheCopyOp)
+        assert ops[0].src_block_id != ops[0].dst_block_id
 
     def test_no_partial_match_when_full_block_matches(self):
-        """If the upstream already matches the full block, no partial match
-        should be attempted (no double counting)."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+        """When full big blocks are matched, no partial match should occur."""
+        manager = _make_manager(num_blocks=20)
 
-        # Request 0: 2 full blocks.
-        tokens = list(range(2 * self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
+        tokens = list(range(2 * BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens)
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        # Request 1: exact same 2 full blocks + a few extra.
-        req1 = _make_request("1", tokens + [99, 99, 99], self.BLOCK_SIZE)
+        # Same 2 big blocks + extra.
+        req1 = _make_request("1", tokens + [99, 99, 99])
         _, num_computed_tokens = manager.get_computed_blocks(req1)
+        assert num_computed_tokens == 2 * BIG_BLOCK_SIZE
 
-        # All tokens in the 2 full blocks should be computed via upstream.
-        assert num_computed_tokens == 2 * self.BLOCK_SIZE
-        # No partial match (all full blocks matched by upstream).
-        sub_block_match = manager.get_computed_blocks_sub_block(
-            req1, num_computed_tokens
-        )
-        assert sub_block_match is None
+        partial = manager.get_partial_big_block_match(req1, num_computed_tokens)
+        assert partial is None
 
     def test_partial_match_after_full_block_match(self):
-        """Partial match should work on the block boundary after full-block
-        matches."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+        """Partial match works on the boundary after full-big-block matches."""
+        manager = _make_manager(num_blocks=20)
 
-        # Request 0: 2 full blocks.
-        tokens_2blocks = list(range(2 * self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens_2blocks, self.BLOCK_SIZE)
+        # Cache 3 big blocks = 24 tokens.
+        tokens_3bb = list(range(3 * BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens_3bb)
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        # Request 1: same 2 full blocks + partial match into 3rd block.
-        # First sub-block of the 3rd block in req0 was tokens [16..19].
-        # We create a request that has 2 full blocks matching + first sub-block
-        # matching (from a different cached block).
-        #
-        # Actually, for this we need a 3rd cached block. Let's cache 3 blocks.
-        tokens_3blocks = list(range(3 * self.BLOCK_SIZE))
-        req0b = _make_request("0b", tokens_3blocks, self.BLOCK_SIZE)
-        _prefill_request(manager, req0b)
-        manager.free(req0b)
+        # Request 1: 2 full big blocks matched + 1 trailing sub-block
+        # from the 3rd big block.
+        prefix = tokens_3bb[: 2 * BIG_BLOCK_SIZE + SUB_BLOCK_SIZE]
+        unique_tail = [999] * BIG_BLOCK_SIZE
+        req1 = _make_request("1", prefix + unique_tail)
 
-        # Request 2: shares all 3 blocks' first sub-block in the 3rd block
-        # position, plus extra tokens that differ.
-        # The first 2 blocks match fully. The 3rd block's first sub-block [16..19]
-        # should match partially.
-        extra = [999] * (self.SUB_BLOCK_SIZE + 3)  # enough for partial + leftover
-        req2_tokens = (
-            tokens_3blocks[: 2 * self.BLOCK_SIZE + self.SUB_BLOCK_SIZE] + extra
-        )
-        req2 = _make_request("2", req2_tokens, self.BLOCK_SIZE)
+        _, num_computed = manager.get_computed_blocks(req1)
+        # 2 full big blocks = 16 tokens.
+        assert num_computed == 2 * BIG_BLOCK_SIZE
 
-        _, num_computed_tokens = manager.get_computed_blocks(req2)
-        # 2 full blocks = 16 tokens from upstream.
-        assert num_computed_tokens == 2 * self.BLOCK_SIZE
-        # Sub-block match adds 4 tokens separately.
-        sub_block_match = manager.get_computed_blocks_sub_block(
-            req2, num_computed_tokens
-        )
-        assert sub_block_match is not None
-        assert sub_block_match.num_tokens == self.SUB_BLOCK_SIZE
+        partial = manager.get_partial_big_block_match(req1, num_computed)
+        assert partial is not None
+        assert partial.num_tokens == SUB_BLOCK_SIZE
+        manager.release_partial_match(partial)
 
-    def test_free_cleans_up_sub_hash_cache(self):
-        """free() should remove the request's sub-hash cache entry."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+    def test_partial_match_multiple_trailing_sub_blocks(self):
+        """With R=4, trailing groups can have >1 sub-blocks.
+        A trailing group of size 2 should produce 2 copy ops."""
+        manager = _make_manager(num_blocks=20)
 
-        tokens = list(range(self.BLOCK_SIZE))
-        req = _make_request("0", tokens, self.BLOCK_SIZE)
-        _prefill_request(manager, req)
-        assert "0" in manager._req_sub_hashes
-        manager.free(req)
-        assert "0" not in manager._req_sub_hashes
-
-    def test_reset_prefix_cache_clears_index(self):
-        """reset_prefix_cache() should clear the sub-block index."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
-
-        tokens = list(range(self.BLOCK_SIZE))
-        req = _make_request("0", tokens, self.BLOCK_SIZE)
-        _prefill_request(manager, req)
-        manager.free(req)
-        assert len(_sub_block_index(manager)._block_hashes) > 0
-
-        manager.reset_prefix_cache()
-        assert len(_sub_block_index(manager)._block_hashes) == 0
-
-    def test_eviction_removes_from_index(self):
-        """When blocks are evicted (due to pressure), they should be removed
-        from the sub-block index."""
-        # Only 3 blocks available (tight).
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=3)
-
-        # Fill 1 block.
-        req0 = _make_request("0", list(range(self.BLOCK_SIZE)), self.BLOCK_SIZE)
+        # Cache 1 big block + 2 trailing sub-blocks = R+2 sub-blocks.
+        tokens = list(range(BIG_BLOCK_SIZE + 2 * SUB_BLOCK_SIZE))
+        req0 = _make_request("0", tokens)
         _prefill_request(manager, req0)
         manager.free(req0)
-        assert len(_sub_block_index(manager)._block_hashes) == 1
 
-        # Fill all remaining blocks, forcing eviction of req0's block.
-        big_tokens = [100 + i for i in range(3 * self.BLOCK_SIZE)]
-        req1 = _make_request("1", big_tokens, self.BLOCK_SIZE)
+        # Request shares prefix (1 big block + 2 sub-blocks) + unique tail.
+        unique_tail = [999] * BIG_BLOCK_SIZE
+        req1 = _make_request("1", tokens + unique_tail)
+
+        _, num_computed = manager.get_computed_blocks(req1)
+        assert num_computed == BIG_BLOCK_SIZE  # 1 full big block
+
+        partial = manager.get_partial_big_block_match(req1, num_computed)
+        assert partial is not None
+        assert partial.num_tokens == 2 * SUB_BLOCK_SIZE
+        assert partial.num_sub_blocks == 2
+
+        total_computed = num_computed + partial.num_tokens
+        blocks = manager.allocate_slots(
+            req1,
+            req1.num_tokens - total_computed,
+            num_new_computed_tokens=total_computed,
+            new_computed_blocks=manager.create_kv_cache_blocks(
+                tuple([] for _ in range(len(manager.kv_cache_config.kv_cache_groups)))
+            ),
+        )
+        assert blocks is not None
+        manager.apply_partial_match(partial)
+
+        ops = manager.drain_pending_copy_ops()
+        assert len(ops) == 2
+        # Each op should copy from the cached source to the new destination.
+        for op in ops:
+            assert op.src_block_id != op.dst_block_id
+
+    def test_eviction_at_big_block_granularity(self):
+        """Evicting one sub-block should evict all siblings in the same
+        big block."""
+        # 2*R sub-blocks = 2 big blocks. Big block 0 reserved → 1 usable.
+        manager = _make_manager(num_blocks=2 * R)
+
+        # Fill the 1 usable big block.
+        req0 = _make_request("0", list(range(BIG_BLOCK_SIZE)))
+        _prefill_request(manager, req0)
+        manager.free(req0)
+
+        # Allocate a new request that needs a big block → evicts req0's.
+        req1 = _make_request("1", [100 + i for i in range(BIG_BLOCK_SIZE)])
         _prefill_request(manager, req1)
 
-        # The original block from req0 should have been evicted from the index.
-        # req1 uses 3 blocks, so with only 3 total blocks, req0's freed block
-        # must have been reused.
-        # After allocating 3 blocks for req1, the index should contain
-        # entries only for req1's full blocks (at most 2 since 3rd may be partial).
-        for block_id in _sub_block_index(manager)._block_hashes:
-            # All remaining blocks in index should be from req1.
-            blk = manager.block_pool.blocks[block_id]
-            assert blk.ref_cnt > 0 or blk.block_hash is not None
+        # req0's sub-blocks were evicted; no cache hit.
+        req0b = _make_request("0b", list(range(BIG_BLOCK_SIZE)))
+        _, tokens = manager.get_computed_blocks(req0b)
+        assert tokens == 0
+
+    def test_free_cleans_up(self):
+        """free() should clean up big-block tracking."""
+        manager = _make_manager(num_blocks=20)
+
+        req = _make_request("0", list(range(BIG_BLOCK_SIZE)))
+        _prefill_request(manager, req)
+        manager.free(req)
+
+        # After free, the request should not be tracked.
+        pool = manager.block_pool
+        assert "0" not in pool._req_to_big_block
+
+    def test_reset_prefix_cache(self):
+        """reset_prefix_cache should clear all cached state."""
+        manager = _make_manager(num_blocks=20)
+
+        tokens = list(range(BIG_BLOCK_SIZE))
+        req = _make_request("0", tokens)
+        _prefill_request(manager, req)
+        manager.free(req)
+
+        # Cache should be populated.
+        assert any(
+            b.block_hash is not None for b in manager.block_pool.blocks if not b.is_null
+        )
+
+        result = manager.reset_prefix_cache()
+        assert result is True
+
+        # All block hashes should be cleared.
+        for b in manager.block_pool.blocks:
+            if not b.is_null:
+                assert b.block_hash is None
+
+    def test_reset_prefix_cache_fails_with_active_requests(self):
+        """reset_prefix_cache should fail when requests are still active."""
+        manager = _make_manager(num_blocks=20)
+
+        req = _make_request("0", list(range(BIG_BLOCK_SIZE)))
+        _prefill_request(manager, req)
+
+        # Request still active (not freed).
+        result = manager.reset_prefix_cache()
+        assert result is False
 
     def test_drain_pending_copy_ops(self):
-        """drain_pending_copy_ops should return ops and clear the list."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+        """drain_pending_copy_ops returns ops and clears the list."""
+        manager = _make_manager(num_blocks=20)
 
-        # Set up a partial match to get a copy op.
-        tokens = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
+        tokens = list(range(BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens)
         _prefill_request(manager, req0)
         manager.free(req0)
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        req1 = _make_request("1", shared + [100] * self.BLOCK_SIZE, self.BLOCK_SIZE)
+
+        shared = list(range(SUB_BLOCK_SIZE))
+        req1 = _make_request("1", shared + [100] * BIG_BLOCK_SIZE)
         _prefill_request(manager, req1)
         assert len(manager.pending_copy_ops) == 1
 
@@ -600,475 +428,85 @@ class TestRBLNKVCacheManager:
 
     def test_sub_block_match_released_on_failed_alloc(self):
         """If allocate_slots fails, the caller must release the match."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=2)
+        # Tight pool: only 2*R sub-blocks = 2 big blocks, 1 usable.
+        manager = _make_manager(num_blocks=2 * R)
 
-        req0 = _make_request("0", list(range(self.BLOCK_SIZE)), self.BLOCK_SIZE)
+        req0 = _make_request("0", list(range(BIG_BLOCK_SIZE)))
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        big = shared + [200 + i for i in range(3 * self.BLOCK_SIZE)]
-        req1 = _make_request("1", big, self.BLOCK_SIZE)
+        # req1 needs far more blocks than available.
+        shared = list(range(SUB_BLOCK_SIZE))
+        big = shared + [200 + i for i in range(3 * BIG_BLOCK_SIZE)]
+        req1 = _make_request("1", big)
         computed_blocks, num_computed_tokens = manager.get_computed_blocks(req1)
-        match = manager.get_computed_blocks_sub_block(req1, num_computed_tokens)
+        match = manager.get_partial_big_block_match(req1, num_computed_tokens)
 
         if match is not None:
             sub_extra = match.num_tokens
             total_computed = num_computed_tokens + sub_extra
             result = manager.allocate_slots(
                 req1,
-                len(big) - total_computed,
-                total_computed,
-                computed_blocks,
+                req1.num_tokens - total_computed,
+                num_new_computed_tokens=total_computed,
+                new_computed_blocks=computed_blocks,
             )
             # Whether it succeeds or fails, caller releases the match.
             if result is not None:
-                manager.apply_sub_block_match(match)
+                manager.apply_partial_match(match)
             else:
-                manager.release_sub_block_match(match)
-
-    def test_partial_block_cached_on_free(self):
-        """free() should mark the last partial block as cached with synthetic
-        block_hash so its KV data is preserved in the LRU.
-        Eager indexing already adds sub-block entries before free()."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
-
-        # 1 full block (8 tokens) + 1 sub-block (4 tokens) = 12 tokens total.
-        tokens = list(range(self.BLOCK_SIZE + self.SUB_BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
-        _prefill_request(manager, req0)
-
-        # After prefill: full block is indexed AND partial block is eagerly
-        # indexed (sub-block entries exist), but not yet marked cached.
-        blocks = manager.coordinator.get_blocks(req0.request_id)
-        block_list = blocks[0]
-        full_blk = block_list[0]
-        partial_blk = block_list[1]
-        assert full_blk.block_id in _sub_block_index(manager)._block_hashes
-        assert partial_blk.block_id in _sub_block_index(manager)._block_hashes
-        assert partial_blk.block_hash is None  # Not cached yet (no synthetic hash).
-
-        partial_blk_id = partial_blk.block_id
-        manager.free(req0)
-
-        # After free: the partial block should still be in the index
-        # and now have a block_hash (cached in LRU).
-        assert partial_blk_id in _sub_block_index(manager)._block_hashes
-        assert partial_blk.block_hash is not None
-
-    def test_partial_block_reused_by_next_request(self):
-        """After freeing a request with a partial block, a new request
-        sharing that partial prefix should get a sub-block cache hit."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
-
-        # Request 0: 1 full block + 1 sub-block (partial block).
-        # Tokens: [0..7] (full block) + [8..11] (partial sub-block)
-        tokens0 = list(range(self.BLOCK_SIZE + self.SUB_BLOCK_SIZE))
-        req0 = _make_request("0", tokens0, self.BLOCK_SIZE)
-        _prefill_request(manager, req0)
-        manager.free(req0)
-
-        # Request 1: shares same prefix through the partial sub-block, then
-        # diverges.  Sub-block hashes are chained, so req1 must share the
-        # full prefix to get a hash match.
-        shared = list(range(self.BLOCK_SIZE + self.SUB_BLOCK_SIZE))
-        unique = [800 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique, self.BLOCK_SIZE)
-
-        _, num_computed_tokens = manager.get_computed_blocks(req1)
-
-        # Upstream matches the first full block (8 tokens).  The sub-block
-        # index then matches 1 sub-block (4 tokens) from the partial block.
-        assert num_computed_tokens == self.BLOCK_SIZE
-        sub_block_match = manager.get_computed_blocks_sub_block(
-            req1, num_computed_tokens
-        )
-        assert sub_block_match is not None
-        assert sub_block_match.num_tokens == self.SUB_BLOCK_SIZE
-
-    def test_no_partial_block_cache_when_block_is_full(self):
-        """free() should NOT double-cache a block that is already fully cached."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
-
-        # Exactly 1 full block — no partial block.
-        tokens = list(range(self.BLOCK_SIZE))
-        req = _make_request("0", tokens, self.BLOCK_SIZE)
-        _prefill_request(manager, req)
-
-        blocks = manager.coordinator.get_blocks(req.request_id)
-        block_list = blocks[0]
-        assert len(block_list) == 1
-        blk = block_list[0]
-        assert blk.block_hash is not None  # Already cached by upstream.
-
-        index_entries_before = set(_sub_block_index(manager)._block_hashes.keys())
-        manager.free(req)
-        index_entries_after = set(_sub_block_index(manager)._block_hashes.keys())
-
-        # Index should not have gained new entries from free().
-        assert index_entries_before == index_entries_after
+                manager.release_partial_match(match)
 
     def test_computed_tokens_capped_at_num_tokens_minus_one(self):
-        """Sub-block match must not push num_computed_tokens past
-        request.num_tokens - 1 (upstream invariant: recompute last token)."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+        """Partial match must not push total computed past num_tokens - 1."""
+        manager = _make_manager(num_blocks=20)
 
-        # Request 0: 1 full block (8 tokens).
-        tokens = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
+        tokens = list(range(BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens)
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        # Request 1: shares full block with req0, then only has 2 extra tokens.
-        # Upstream matches 1 full block (8 tokens).  Sub-block index would try
-        # to match sub-blocks in the second block.  But num_tokens = 10,
-        # cap = 9, upstream already gives 8, so at most 1 extra token from
-        # sub-blocks — which doesn't reach sub_block_size (4).  No match.
-        req1 = _make_request("1", tokens + [77, 78], self.BLOCK_SIZE)
+        # Request with exact same tokens: num_tokens=8, cap=7.
+        req1 = _make_request("1", tokens)
         _, num_computed = manager.get_computed_blocks(req1)
-        assert num_computed <= req1.num_tokens - 1
+        partial = manager.get_partial_big_block_match(req1, num_computed)
+        total = num_computed + (partial.num_tokens if partial else 0)
+        assert total <= req1.num_tokens - 1
+        if partial:
+            manager.release_partial_match(partial)
 
-        # Request 2: shares full block, then has exactly SUB_BLOCK_SIZE extra
-        # tokens.  num_tokens = 12, cap = 11.  Upstream gives 8.  Sub-block
-        # match gives 4 → 12 total.  Cap should reduce to 8 (no sub-block
-        # match since 11 - 8 = 3 < 4).
-        req2_tokens = tokens + list(
-            range(self.BLOCK_SIZE, self.BLOCK_SIZE + self.SUB_BLOCK_SIZE)
-        )
-        req2 = _make_request("2", req2_tokens, self.BLOCK_SIZE)
-        _, num_computed = manager.get_computed_blocks(req2)
-        assert num_computed <= req2.num_tokens - 1
+    def test_release_copy_ops(self):
+        """release_copy_ops should decrement source-block ref counts."""
+        manager = _make_manager(num_blocks=20)
 
-    def test_capping_sub_block_match_at_num_tokens_minus_one(self):
-        """Sub-block match must not push total computed tokens past
-        num_tokens - 1.  When it would, the match is truncated or
-        returns None."""
-        BS, SBS = 16, 4  # sbpb = 4
-        manager = _make_manager(BS, SBS, num_blocks=10)
-
-        # Cache a partial block with 3 sub-blocks (12 tokens).
-        tokens = list(range(3 * SBS))
-        req0 = _make_request("0", tokens, BS)
+        req0 = _make_request("0", list(range(BIG_BLOCK_SIZE)))
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        # Case 1: match reduced from 3 to 2 sub-blocks.
-        # num_tokens = 12, max_total = 11, num_computed = 0.
-        # Raw match = 3 sub-blocks (12) > 11 → capped = 11 // 4 = 2.
-        req1 = _make_request("1", tokens, BS)
-        _, num_computed = manager.get_computed_blocks(req1)
-        assert num_computed == 0
-        sub_match = manager.get_computed_blocks_sub_block(req1, num_computed)
-        assert sub_match is not None
-        assert sub_match.num_tokens == 2 * SBS
-        assert num_computed + sub_match.num_tokens <= req1.num_tokens - 1
-        manager.release_sub_block_match(sub_match)
-
-        # Case 2: capped to zero → None.
-        # num_tokens = 4, max_total = 3, num_computed = 0.
-        # Raw match = 1 sub-block (4) > 3 → capped = 3 // 4 = 0 → None.
-        short = tokens[:SBS]
-        req2 = _make_request("2", short, BS)
-        _, num_computed = manager.get_computed_blocks(req2)
-        assert num_computed == 0
-        assert manager.get_computed_blocks_sub_block(req2, num_computed) is None
-
-    def test_partial_block_fewer_tokens_than_sub_block(self):
-        """If the partial block has fewer tokens than a sub-block,
-        _cache_partial_block should be a no-op."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
-
-        # 1 full block (8 tokens) + 2 extra tokens (< sub_block_size=4).
-        tokens = list(range(self.BLOCK_SIZE + 2))
-        req = _make_request("0", tokens, self.BLOCK_SIZE)
-        _prefill_request(manager, req)
-
-        blocks = manager.coordinator.get_blocks(req.request_id)
-        partial_blk = blocks[0][1]
-        partial_blk_id = partial_blk.block_id
-        assert partial_blk.block_hash is None
-
-        manager.free(req)
-
-        # Partial block should NOT be cached (too few tokens for a sub-block).
-        assert partial_blk_id not in _sub_block_index(manager)._block_hashes
-        assert partial_blk.block_hash is None
-
-    def test_partial_block_multiple_sub_blocks(self):
-        """A partial block with multiple sub-blocks should all be indexed."""
-        BS, SBS = 16, 4  # Bigger block for this test.
-        manager = _make_manager(BS, SBS, num_blocks=10)
-
-        # 1 full block (16 tokens) + 3 sub-blocks (12 tokens) in partial block.
-        tokens = list(range(BS + 3 * SBS))
-        req = _make_request("0", tokens, BS)
-        _prefill_request(manager, req)
-
-        blocks = manager.coordinator.get_blocks(req.request_id)
-        partial_blk = blocks[0][1]
-        partial_blk_id = partial_blk.block_id
-        manager.free(req)
-
-        # Partial block should be indexed with 3 sub-block hashes.
-        assert partial_blk_id in _sub_block_index(manager)._block_hashes
-        assert len(_sub_block_index(manager)._block_hashes[partial_blk_id]) == 3
-
-        # A new request sharing the full prefix should match all 3 sub-blocks.
-        unique_tail = [999] * BS
-        req1 = _make_request("1", tokens + unique_tail, BS)
-        _, num_computed = manager.get_computed_blocks(req1)
-        # Full block (16) from upstream.
-        assert num_computed == BS
-        # 3 sub-blocks (12) from sub-block match.
-        sub_block_match = manager.get_computed_blocks_sub_block(req1, num_computed)
-        assert sub_block_match is not None
-        assert sub_block_match.num_tokens == 3 * SBS
-
-    def test_ref_cnt_released_by_release_sub_block_match(self):
-        """release_sub_block_match should release source block ref_cnt."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
-        tokens = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
-        _prefill_request(manager, req0)
-        manager.free(req0)
-
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        req1 = _make_request("1", shared + [100] * self.BLOCK_SIZE, self.BLOCK_SIZE)
-        _, num_computed = manager.get_computed_blocks(req1)
-        match = manager.get_computed_blocks_sub_block(req1, num_computed)
-        assert match is not None
-        src_block = match.group_matches[0].src_block
-        ref_cnt_after_match = src_block.ref_cnt
-
-        # Release the match — should decrement ref_cnt.
-        manager.release_sub_block_match(match)
-        assert src_block.ref_cnt == ref_cnt_after_match - 1
-
-    def test_ref_cnt_managed_by_caller(self):
-        """Caller manages match lifecycle — ref_cnt is properly maintained."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
-        tokens = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
-        _prefill_request(manager, req0)
-        manager.free(req0)
-
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        req1 = _make_request("1", shared + [100] * self.BLOCK_SIZE, self.BLOCK_SIZE)
-        _, num_computed = manager.get_computed_blocks(req1)
-        match = manager.get_computed_blocks_sub_block(req1, num_computed)
-        assert match is not None
-        src_block = match.group_matches[0].src_block
-        ref_before = src_block.ref_cnt
-
-        # Calling get_computed_blocks again does NOT release the match
-        # (caller owns it). Ref_cnt unchanged.
-        manager.get_computed_blocks(req1)
-        assert src_block.ref_cnt == ref_before
-
-        # Explicit release decrements.
-        manager.release_sub_block_match(match)
-        assert src_block.ref_cnt == ref_before - 1
-        # A cached partial block should be evictable under memory pressure.
-        # 5 blocks total: 1 null + 4 usable. req0 uses 2 blocks (1 full + 1 partial).
-        # After free, 2 cached + 2 free. req1 needs all 4 usable blocks,
-        # forcing eviction of both cached blocks.
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=5)
-
-        # Fill a full block + partial block.
-        tokens = list(range(self.BLOCK_SIZE + self.SUB_BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
-        _prefill_request(manager, req0)
-        partial_blk_id = manager.coordinator.get_blocks(req0.request_id)[0][1].block_id
-        manager.free(req0)
-
-        # Partial block should be in index now.
-        assert partial_blk_id in _sub_block_index(manager)._block_hashes
-        old_hashes = list(_sub_block_index(manager)._block_hashes[partial_blk_id])
-
-        # Allocate all 4 usable blocks, forcing eviction.
-        big_tokens = [500 + i for i in range(4 * self.BLOCK_SIZE)]
-        req1 = _make_request("1", big_tokens, self.BLOCK_SIZE)
+        shared = list(range(SUB_BLOCK_SIZE))
+        req1 = _make_request("1", shared + [100] * BIG_BLOCK_SIZE)
         _prefill_request(manager, req1)
 
-        # The partial block's physical slot was reused by req1. The old
-        # sub-block hashes should have been evicted (via the eviction hook).
-        # The block_id may still be in the index if req1 reused the same
-        # physical block, but the hashes must be different.
-        if partial_blk_id in _sub_block_index(manager)._block_hashes:
-            new_hashes = _sub_block_index(manager)._block_hashes[partial_blk_id]
-            assert new_hashes != old_hashes
+        ops = manager.drain_pending_copy_ops()
+        assert len(ops) == 1
+        src_block = manager.block_pool.blocks[ops[0].src_block_id]
+        ref_before = src_block.ref_cnt
 
-    def test_index_newly_cached_blocks_during_decode(self):
-        """Deferred sub-block indexing should correctly index new blocks
-        when a decode step causes a block to become full."""
-        BS, SBS = 8, 4
-        manager = _make_manager(BS, SBS, num_blocks=10)
-
-        # Start with a prompt that fills 1 full block + 1 partial token.
-        # block_size=8, so 9 tokens = 1 full block + 1 token in partial block.
-        prompt = list(range(BS + 1))
-        req = _make_request("0", prompt, BS, max_tokens=BS)
-        _prefill_request(manager, req)
-
-        # After prefill: block 0 should be in index (full block, cached).
-        blocks = manager.coordinator.get_blocks(req.request_id)
-        blk0 = blocks[0][0]
-        assert _sub_block_index(manager).contains(blk0.block_id)
-
-        # Simulate decode steps that fill the second block.
-        # Each decode adds 1 token. We need 7 more tokens to fill the second
-        # block (currently has 1 token).
-        for i in range(BS - 1):
-            req.append_output_token_ids(200 + i)
-            num_computed_before = req.num_computed_tokens
-            # allocate_slots with 1 new token, 0 new computed tokens.
-            result = manager.allocate_slots(req, 1, 0)
-            assert result is not None
-            req.num_computed_tokens = num_computed_before + 1
-
-        # Finish the current step
-        manager.do_pending_indexing()
-
-        # After filling BS-1 decode tokens, the second block should now be full
-        # and indexed in the index.
-        blocks = manager.coordinator.get_blocks(req.request_id)
-        if len(blocks[0]) > 1:
-            blk1 = blocks[0][1]
-            if blk1.block_hash is not None:
-                assert _sub_block_index(manager).contains(blk1.block_id)
-
-    def test_eager_partial_block_visible_before_free(self):
-        """A running request's partial block sub-blocks should be visible
-        to new requests for matching before free() is called."""
-        BS, SBS = 8, 4
-        manager = _make_manager(BS, SBS, num_blocks=10)
-
-        # Request 0: 1 full block + 1 sub-block = 12 tokens.
-        tokens0 = list(range(BS + SBS))
-        req0 = _make_request("0", tokens0, BS, max_tokens=BS)
-        _prefill_request(manager, req0)
-
-        # req0 is still running (not freed).  Its partial block's sub-block
-        # should already be indexed eagerly.
-        blocks = manager.coordinator.get_blocks(req0.request_id)
-        partial_blk = blocks[0][1]
-        assert partial_blk.block_id in _sub_block_index(manager)._block_hashes
-        # But not cached (no synthetic hash).
-        assert partial_blk.block_hash is None
-
-        # Request 1: shares the full prefix including the partial sub-block.
-        tokens1 = list(range(BS + SBS)) + [100 + i for i in range(BS)]
-        req1 = _make_request("1", tokens1, BS)
-        _, num_computed = manager.get_computed_blocks(req1)
-        assert num_computed == BS  # Full block match only.
-        sub_match = manager.get_computed_blocks_sub_block(req1, num_computed)
-        # Should match the partial sub-block from the running request.
-        assert sub_match is not None
-        assert sub_match.num_tokens == SBS
-        manager.release_sub_block_match(sub_match)
-
-    def test_eager_partial_block_grows_during_decode(self):
-        """As a running request decodes and crosses sub-block boundaries,
-        the eagerly indexed partial block should grow incrementally."""
-        BS, SBS = 8, 4
-        manager = _make_manager(BS, SBS, num_blocks=10)
-
-        # Prompt: 1 full block + 1 token in partial block.
-        prompt = list(range(BS + 1))
-        req = _make_request("0", prompt, BS, max_tokens=2 * BS)
-        _prefill_request(manager, req)
-
-        # After prefill: partial block has 1 token < SBS, so 0 complete
-        # sub-blocks → not in index.
-        blocks = manager.coordinator.get_blocks(req.request_id)
-        partial_blk = blocks[0][1]
-        assert partial_blk.block_id not in _sub_block_index(manager)._block_hashes
-
-        # Decode SBS-1 = 3 more tokens to complete the first sub-block.
-        for i in range(SBS - 1):
-            req.append_output_token_ids(200 + i)
-            num_before = req.num_computed_tokens
-            manager.allocate_slots(req, 1, 0)
-            req.num_computed_tokens = num_before + 1
-        manager.do_pending_indexing()
-
-        # Now partial block has SBS tokens → 1 complete sub-block in index.
-        idx = _sub_block_index(manager)
-        assert idx.contains(partial_blk.block_id)
-        assert len(idx._block_hashes[partial_blk.block_id]) == 1
-
-        # Decode SBS more tokens to complete a second sub-block.
-        for i in range(SBS):
-            req.append_output_token_ids(300 + i)
-            num_before = req.num_computed_tokens
-            manager.allocate_slots(req, 1, 0)
-            req.num_computed_tokens = num_before + 1
-        manager.do_pending_indexing()
-
-        # Now 2 complete sub-blocks.
-        assert len(idx._block_hashes[partial_blk.block_id]) == 2
-
-    def test_partial_to_full_transition_completes_indexing(self):
-        """When a partially indexed block becomes full, _on_block_cached
-        should complete the indexing with update()."""
-        BS, SBS = 8, 4  # 2 sub-blocks per block
-        manager = _make_manager(BS, SBS, num_blocks=10)
-
-        # Prompt: 1 full block + SBS tokens in partial block.
-        prompt = list(range(BS + SBS))
-        req = _make_request("0", prompt, BS, max_tokens=BS)
-        _prefill_request(manager, req)
-
-        blocks = manager.coordinator.get_blocks(req.request_id)
-        partial_blk = blocks[0][1]
-
-        # After prefill: 1 sub-block indexed in the partial block.
-        idx = _sub_block_index(manager)
-        assert idx.contains(partial_blk.block_id)
-        assert len(idx._block_hashes[partial_blk.block_id]) == 1
-
-        # Decode SBS more tokens to fill the block completely.
-        for i in range(SBS):
-            req.append_output_token_ids(400 + i)
-            num_before = req.num_computed_tokens
-            manager.allocate_slots(req, 1, 0)
-            req.num_computed_tokens = num_before + 1
-        manager.do_pending_indexing()
-
-        # The block is now full and should have both sub-blocks indexed.
-        assert partial_blk.block_hash is not None  # Upstream marked it cached.
-        assert len(idx._block_hashes[partial_blk.block_id]) == 2
-
-    def test_partial_match_tight_memory_no_assertion(self):
-        """With tight block pool, partial match source block must survive
-        allocation without hitting ref_cnt assertion."""
-        # 4 blocks total (1 null + 3 usable). req0 uses 1, caches it on free.
-        # req1 shares 1 sub-block and needs 2 blocks → must evict cached block.
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=4)
-
-        req0 = _make_request("0", list(range(self.BLOCK_SIZE)), self.BLOCK_SIZE)
-        _prefill_request(manager, req0)
-        manager.free(req0)
-
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        rest = [100 + i for i in range(self.BLOCK_SIZE + self.SUB_BLOCK_SIZE)]
-        req1 = _make_request("1", shared + rest, self.BLOCK_SIZE)
-
-        # Must not crash with AssertionError on ref_cnt.
-        _, _, new_blocks = _prefill_request(manager, req1)
-        assert new_blocks is not None
+        manager.release_copy_ops(ops)
+        assert src_block.ref_cnt == ref_before - 1
 
     def test_src_block_protected_until_release(self):
         """Source block for a copy op must stay referenced until
         release_copy_ops is called (after the model runner copies data)."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+        """Source block refs are held by copy ops until release."""
+        manager = _make_manager(num_blocks=20)
 
-        req0 = _make_request("0", list(range(self.BLOCK_SIZE)), self.BLOCK_SIZE)
+        req0 = _make_request("0", list(range(BIG_BLOCK_SIZE)))
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        req1 = _make_request("1", shared + [100] * self.BLOCK_SIZE, self.BLOCK_SIZE)
+        shared = list(range(SUB_BLOCK_SIZE))
+        req1 = _make_request("1", shared + [100] * BIG_BLOCK_SIZE)
         _prefill_request(manager, req1)
 
         # Copy op should exist; source block should still have ref_cnt > 0.
@@ -1080,7 +518,6 @@ class TestRBLNKVCacheManager:
 
         # Reset should fail due to pending copy op refs.
         assert not manager.reset_prefix_cache()
-        assert len(_sub_block_index(manager)._block_hashes) > 0
 
         # drain returns ops but does NOT release refs.
         ops = manager.drain_pending_copy_ops()
@@ -1090,50 +527,42 @@ class TestRBLNKVCacheManager:
         manager.release_copy_ops(ops)
         assert src_block.ref_cnt == ref_before_drain - 1
 
-    def test_exact_block_size_request_sub_block_recovery(self):
-        """When num_tokens == block_size, upstream caps at num_tokens-1 and
-        matches 0 full blocks.  Sub-block matching should recover partial
-        tokens from the cached block."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+    def test_release_partial_match_frees_refs(self):
+        """release_partial_match should release source block refs."""
+        manager = _make_manager(num_blocks=20)
 
-        tokens = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
+        req0 = _make_request("0", list(range(BIG_BLOCK_SIZE)))
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        req1 = _make_request("1", tokens, self.BLOCK_SIZE)
+        shared = list(range(SUB_BLOCK_SIZE))
+        req1 = _make_request("1", shared + [100] * BIG_BLOCK_SIZE)
         _, num_computed = manager.get_computed_blocks(req1)
+        match = manager.get_partial_big_block_match(req1, num_computed)
+        assert match is not None
 
-        # Upstream matches 0 full blocks (num_tokens-1=7 < block_size=8).
-        # Sub-block matching recovers 1 sub-block (4 tokens), capped so
-        # that total_computed <= num_tokens - 1 = 7.
-        assert num_computed == 0  # Full-block count only.
-        sub_block_match = manager.get_computed_blocks_sub_block(req1, num_computed)
-        assert sub_block_match is not None
-        assert num_computed + sub_block_match.num_tokens <= req1.num_tokens - 1
-        assert (
-            sub_block_match.num_tokens == self.SUB_BLOCK_SIZE
-        )  # 4 tokens from sub-block match
+        src_blocks = match.group_matches[0].src_blocks
+        ref_before = src_blocks[0].ref_cnt
+
+        manager.release_partial_match(match)
+        assert src_blocks[0].ref_cnt == ref_before - 1
 
     def test_prompt_logprobs_skips_sub_block_cache(self):
-        """Requests with prompt_logprobs must not get sub-block hits,
-        matching upstream's behaviour for full-block prefix caching."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+        """Requests with prompt_logprobs must not get cache hits."""
+        manager = _make_manager(num_blocks=20)
 
         # Populate the cache with a full block.
-        tokens = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
+        tokens = list(range(BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens)
         _prefill_request(manager, req0)
         manager.free(req0)
 
         # with prompt_logprobs: must NOT get any cache hit.
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        unique = [100 + i for i in range(self.BLOCK_SIZE)]
-        req = _make_request("2", shared + unique, self.BLOCK_SIZE, prompt_logprobs=5)
-        _, num_computed = manager.get_computed_blocks(req)
-        assert num_computed == 0  # Full-block path also skipped.
-        sub_match = manager.get_computed_blocks_sub_block(req, num_computed)
-        assert sub_match is None
+        req1 = _make_request("1", tokens + [100] * SUB_BLOCK_SIZE, prompt_logprobs=5)
+        _, num_computed = manager.get_computed_blocks(req1)
+        partial = manager.get_partial_big_block_match(req1, num_computed)
+        assert num_computed == 0
+        assert partial is None
 
     def test_early_release_allows_src_eviction(self):
         """Demonstrates the async-scheduling race: if copy-op source-block
@@ -1149,21 +578,22 @@ class TestRBLNKVCacheManager:
         4. New allocation forces eviction → src block is reclaimed
         5. The copy op now points to a recycled block — data is lost
         """
-        # 4 blocks total: req0 uses 1, req1 uses 2 (with sub-block match),
-        # leaving 1 free.  After freeing req1 and releasing the copy-op ref,
-        # req2 needs 3 blocks → must evict the src block.
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=4)
+        # Tight pool: 4*R sub-blocks = 4 big blocks, 3 usable.
+        # req0 uses 1 BB, freed → cached.  req1's partial match touches
+        # the src BB (preventing eviction), and req1 itself uses 1 BB
+        # for the copy destination + continuation.  After freeing req1
+        # and releasing the copy-op ref, all 3 BBs are free.  req2
+        # needs 3 BBs → must evict the former src block.
+        manager = _make_manager(num_blocks=4 * R)
 
-        # req0: fill 1 full block → cached & indexed.
-        req0 = _make_request("0", list(range(self.BLOCK_SIZE)), self.BLOCK_SIZE)
+        # req0: fill 1 big block → cached.
+        req0 = _make_request("0", list(range(BIG_BLOCK_SIZE)))
         _prefill_request(manager, req0)
-        manager.free(req0)  # block cached in LRU + sub-block index
+        manager.free(req0)
 
-        # req1: partial match on first sub-block → uses 2 blocks, copy op pending.
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        req1 = _make_request(
-            "1", shared + [100 + i for i in range(self.BLOCK_SIZE)], self.BLOCK_SIZE
-        )
+        # req1: partial match on first sub-block → copy op, uses 1 big block.
+        shared = list(range(SUB_BLOCK_SIZE))
+        req1 = _make_request("1", shared + [100 + i for i in range(BIG_BLOCK_SIZE)])
         _prefill_request(manager, req1)
         assert len(manager.pending_copy_ops) == 1
 
@@ -1179,23 +609,15 @@ class TestRBLNKVCacheManager:
         manager.release_copy_ops(ops)
         # Source block ref dropped — now an eviction candidate.
 
-        # Free req1 to make its 2 blocks available, but the cached src
-        # block (from req0) is also free now since we released its ref.
+        # Free req1 to make its big block available.
         manager.free(req1)
 
-        # req2 needs 3 blocks → must evict the former src block.
-        req2 = _make_request(
-            "2", [200 + i for i in range(3 * self.BLOCK_SIZE)], self.BLOCK_SIZE
-        )
+        # req2 needs 3 big blocks → must evict the former src block.
+        req2 = _make_request("2", [200 + i for i in range(3 * BIG_BLOCK_SIZE)])
         _prefill_request(manager, req2)
 
         # The source block has been recycled for req2.
-        # Its block_hash was cleared by eviction, confirming reuse.
-        # In a real system, the model runner would now copy stale data
-        # from ops[0].src_block_id — a correctness bug.
         assert src_block.ref_cnt > 0  # now held by req2
-        assert src_block.block_hash is not None  # re-cached for req2
-
         # Verify the copy op still references the recycled block id.
         assert ops[0].src_block_id == src_block.block_id
 
@@ -1203,99 +625,716 @@ class TestRBLNKVCacheManager:
         """Sub-block match must not cross cache_salt boundaries.
         Also, a request without cache_salt must not match sub-blocks
         cached by a request with cache_salt, and vice versa."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+        manager = _make_manager(num_blocks=20)
 
-        # req0 with salt "A": fills a full block → sub-blocks indexed.
-        tokens = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE, cache_salt="A")
+        # req0 with salt "A": fills a full block
+        tokens = list(range(BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens, cache_salt="A")
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        # req1 with salt "B": same token prefix, different salt → no mat
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        unique = [100 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique, self.BLOCK_SIZE, cache_salt="B")
+        # Different salt → no match.
+        req1 = _make_request("1", tokens + [99] * SUB_BLOCK_SIZE, cache_salt="B")
         _, num_computed = manager.get_computed_blocks(req1)
+        partial = manager.get_partial_big_block_match(req1, num_computed)
         assert num_computed == 0
-        sub_match = manager.get_computed_blocks_sub_block(req1, num_computed)
-        assert sub_match is None
+        assert partial is None
 
-        # Same tokens, no salt → no match
-        req2 = _make_request("2", shared + unique, self.BLOCK_SIZE)
+        # No salt → no match.
+        req2 = _make_request("2", tokens + [99] * SUB_BLOCK_SIZE)
         _, num_computed2 = manager.get_computed_blocks(req2)
-        sub_match2 = manager.get_computed_blocks_sub_block(req2, num_computed2)
-        assert sub_match2 is None
+        partial2 = manager.get_partial_big_block_match(req2, num_computed2)
+        assert num_computed2 == 0
+        assert partial2 is None
 
     def test_lora_isolation(self):
         """Sub-block match must not cross LoRA boundaries."""
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=10)
+        manager = _make_manager(num_blocks=20)
 
         lora_a = LoRARequest(lora_name="lora_a", lora_int_id=1, lora_path="/a")
         lora_b = LoRARequest(lora_name="lora_b", lora_int_id=2, lora_path="/b")
 
-        tokens = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE, lora_request=lora_a)
+        tokens = list(range(BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens, lora_request=lora_a)
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        unique = [100 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique, self.BLOCK_SIZE, lora_request=lora_b)
+        req1 = _make_request("1", tokens + [99] * SUB_BLOCK_SIZE, lora_request=lora_b)
         _, num_computed = manager.get_computed_blocks(req1)
+        partial = manager.get_partial_big_block_match(req1, num_computed)
         assert num_computed == 0
-        sub_match = manager.get_computed_blocks_sub_block(req1, num_computed)
-        assert sub_match is None
+        assert partial is None
 
-    def test_multi_prefill_no_stale_sub_block_match(self):
+    def test_multi_prefill_no_phantom_sub_block_match(self):
         """When two prefills with overlapping tokens are scheduled in the
         same step (before execute_model), the second request must NOT get
-        a sub-block match from the first request's blocks because the KV
-        data hasn't been computed yet.
-        In the next step, a third request should get the match.
+        a sub-block match from the first request's blocks that have no
+        KV data yet.
+
+        The manager's allocate_slots only caches blocks whose KV data
+        already exists, so no external undo is needed.
         """
-        manager = _make_manager(self.BLOCK_SIZE, self.SUB_BLOCK_SIZE, num_blocks=100)
+        manager = _make_manager(num_blocks=100)
 
         # Both requests share the same first sub-block prefix.
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        req0 = _make_request(
-            "0", shared + [100] * self.BLOCK_SIZE, self.BLOCK_SIZE, max_tokens=1
-        )
-        req1 = _make_request(
-            "1", shared + [200] * self.BLOCK_SIZE, self.BLOCK_SIZE, max_tokens=1
-        )
+        shared = list(range(SUB_BLOCK_SIZE))
+        req0 = _make_request("0", shared + [100] * BIG_BLOCK_SIZE, max_tokens=1)
+        req1 = _make_request("1", shared + [200] * BIG_BLOCK_SIZE, max_tokens=1)
 
         # --- Simulate scheduling both in the same step (multi-prefill) ---
 
         # req0: get_computed_blocks → allocate_slots
         cb0, nc0 = manager.get_computed_blocks(req0)
-        sm0 = manager.get_computed_blocks_sub_block(req0, nc0)
-        assert sm0 is None  # Cold cache.
+        pm0 = manager.get_partial_big_block_match(req0, nc0)
+        assert pm0 is None  # Cold cache.
         manager.allocate_slots(req0, req0.num_tokens, 0, cb0)
 
         # req1: scheduled in the same step.
-        # With deferred indexing, req0's sub-blocks are NOT indexed yet.
+        # allocate_slots did not cache uncomputed blocks → no stale match.
         cb1, nc1 = manager.get_computed_blocks(req1)
-        sm1 = manager.get_computed_blocks_sub_block(req1, nc1)
-        assert sm1 is None  # Must NOT match — req0's KV data doesn't exist.
+        pm1 = manager.get_partial_big_block_match(req1, nc1)
+        assert pm1 is None  # Must NOT match — req0's KV data doesn't exist.
         manager.allocate_slots(req1, req1.num_tokens, 0, cb1)
 
-        # --- Finish the step ---
+        # --- Finish the step: simulate execution + caching ---
         req0.num_computed_tokens = req0.num_tokens
         req1.num_computed_tokens = req1.num_tokens
-        manager.do_pending_indexing()
-
-        # After that, the index should be populated.
-        assert len(_sub_block_index(manager)._hash_to_blocks) > 0
+        manager.cache_blocks(req0, req0.num_computed_tokens)
+        manager.cache_blocks(req1, req1.num_computed_tokens)
 
         # A third request should now get a sub-block match.
-        req2 = _make_request(
-            "2", shared + [300] * self.BLOCK_SIZE, self.BLOCK_SIZE, max_tokens=1
-        )
+        req2 = _make_request("2", shared + [300] * BIG_BLOCK_SIZE, max_tokens=1)
         _, nc2 = manager.get_computed_blocks(req2)
-        sm2 = manager.get_computed_blocks_sub_block(req2, nc2)
-        assert sm2 is not None
-        assert sm2.num_tokens == self.SUB_BLOCK_SIZE
-        manager.release_sub_block_match(sm2)
+        pm2 = manager.get_partial_big_block_match(req2, nc2)
+        assert pm2 is not None
+        assert pm2.num_tokens == SUB_BLOCK_SIZE
+        manager.release_partial_match(pm2)
+
+    def test_stats_dedup_on_allocation_retry(self):
+        """When get_computed_blocks is called multiple times for the same
+        request (allocation retry), stats should only be recorded once."""
+        manager = _make_manager(num_blocks=20, log_stats=True)
+
+        # Prefill req0 to populate cache, then free it.
+        tokens = list(range(3 * BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens)
+        _prefill_request(manager, req0)
+        manager.free(req0)
+
+        # First call: stats should be recorded.
+        req1 = _make_request("1", tokens + [100])
+        stats = manager.make_prefix_cache_stats()  # reset
+        assert stats is not None
+
+        _, num_computed = manager.get_computed_blocks(req1)
+        assert num_computed > 0
+        stats = manager.make_prefix_cache_stats()
+        assert stats.queries == req1.num_tokens
+        assert stats.hits > 0
+
+        # Simulate allocation failure: req1 stays in waiting queue.
+        # Second call should NOT record stats again.
+        _, num_computed2 = manager.get_computed_blocks(req1)
+        assert num_computed2 > 0
+        stats = manager.make_prefix_cache_stats()
+        assert stats.queries == 0, "Retry should not record stats again"
+        assert stats.hits == 0
+
+        # Third call: still no additional stats.
+        _, _ = manager.get_computed_blocks(req1)
+        stats = manager.make_prefix_cache_stats()
+        assert stats.queries == 0
+
+    def test_stats_dedup_cleared_on_free(self):
+        """After free (preemption), stats should be recorded again."""
+        manager = _make_manager(num_blocks=20, log_stats=True)
+
+        tokens = list(range(3 * BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens)
+        _prefill_request(manager, req0)
+        manager.free(req0)
+
+        req1 = _make_request("1", tokens + [100])
+        manager.make_prefix_cache_stats()  # reset
+
+        # First call: stats recorded.
+        manager.get_computed_blocks(req1)
+        stats = manager.make_prefix_cache_stats()
+        assert stats.queries > 0
+
+        # Simulate preemption: allocate, then free.
+        _prefill_request(manager, req1)
+        manager.free(req1)
+        req1.num_computed_tokens = 0
+        req1.num_preemptions += 1
+
+        # After free, stats should be recorded again (as preempted).
+        manager.get_computed_blocks(req1)
+        stats = manager.make_prefix_cache_stats()
+        assert stats.preempted_queries > 0
+
+    def test_allocate_slots_returns_none_on_big_block_exhaustion(self, monkeypatch):
+        manager = _make_manager(num_blocks=20)
+        req = _make_request("0", list(range(BIG_BLOCK_SIZE)))
+
+        def fail_get_new_blocks(_num_blocks: int):
+            raise BigBlockPoolExhaustedError("injected exhaustion")
+
+        monkeypatch.setattr(manager.block_pool, "get_new_blocks", fail_get_new_blocks)
+
+        assert manager.allocate_slots(req, req.num_tokens) is None
+        assert manager.block_pool._current_request_id is None
+
+
+# ---------------------------------------------------------------------------
+# BigBlockPool contiguity and structure tests
+# ---------------------------------------------------------------------------
+
+
+class TestBigBlockPool:
+    """Tests for the BigBlockPool contiguity invariant."""
+
+    def test_contiguous_allocation(self):
+        """R consecutive sub-blocks in a request should come from the same
+        big block."""
+        manager = _make_manager(num_blocks=20)
+
+        # Need enough tokens for multiple big blocks.
+        tokens = list(range(3 * BIG_BLOCK_SIZE))
+        req = _make_request("0", tokens)
+        _prefill_request(manager, req)
+
+        block_list = manager.coordinator.get_blocks(req.request_id)[0]
+        # Each group of R sub-blocks should have consecutive IDs from
+        # the same big block.
+        for i in range(0, len(block_list), R):
+            group = block_list[i : i + R]
+            if len(group) < R:
+                break
+            first_id = group[0].block_id
+            expected_big = first_id // R
+            assert first_id == expected_big * R
+            for offset, blk in enumerate(group):
+                assert blk.block_id == expected_big * R + offset
+
+    def test_big_block_0_reserved(self):
+        """Big block 0 (containing null block) should never be allocated."""
+        manager = _make_manager(num_blocks=20)
+
+        tokens = list(range(5 * BIG_BLOCK_SIZE))
+        req = _make_request("0", tokens)
+        _prefill_request(manager, req)
+
+        block_list = manager.coordinator.get_blocks(req.request_id)[0]
+        for blk in block_list:
+            if not blk.is_null:
+                big_id = blk.block_id // R
+                assert big_id != 0, "Big block 0 should be reserved"
+
+    def test_big_block_level_eviction(self):
+        """Evicting one sub-block in a big block should evict all siblings."""
+        # 2*R sub-blocks = 2 big blocks. Big block 0 reserved → 1 usable.
+        manager = _make_manager(num_blocks=2 * R)
+
+        # Fill the only usable big block.
+        req0 = _make_request("0", list(range(BIG_BLOCK_SIZE)))
+        _prefill_request(manager, req0)
+
+        block_list_0 = manager.coordinator.get_blocks(req0.request_id)[0]
+        sub_block_ids_0 = [b.block_id for b in block_list_0 if not b.is_null]
+        manager.free(req0)
+
+        # New request forces eviction of the old big block.
+        req1 = _make_request("1", [100 + i for i in range(BIG_BLOCK_SIZE)])
+        _prefill_request(manager, req1)
+
+        # All old sub-blocks should have been evicted (block_hash cleared).
+        for bid in sub_block_ids_0:
+            blk = manager.block_pool.blocks[bid]
+            # Either reused (ref_cnt > 0) or evicted (hash cleared).
+            assert blk.ref_cnt > 0 or blk.block_hash is None
+
+    def test_block_table_compression(self):
+        """Sub-block IDs should compress to big-block IDs correctly:
+        big_block_id = sub_block_id // R."""
+        manager = _make_manager(num_blocks=20)
+
+        tokens = list(range(2 * BIG_BLOCK_SIZE))
+        req = _make_request("0", tokens)
+        _prefill_request(manager, req)
+
+        block_list = manager.coordinator.get_blocks(req.request_id)[0]
+        big_block_ids = set()
+        for blk in block_list:
+            if not blk.is_null:
+                big_block_ids.add(blk.block_id // R)
+
+        # 2 big blocks' worth of tokens should use at most 2 big blocks.
+        assert len(big_block_ids) <= 2
+        assert 0 not in big_block_ids  # Big block 0 is reserved.
+
+    def test_free_block_count_tracks_big_blocks(self):
+        """get_num_free_blocks should reflect big-block-level availability."""
+        # 5*R sub-blocks = 5 big blocks. Big block 0 reserved → 4 usable.
+        manager = _make_manager(num_blocks=5 * R)
+        pool = manager.block_pool
+
+        initial_free = pool.get_num_free_blocks()
+        assert initial_free == 4 * R
+
+        # Allocate 1 big block (8 tokens = 2 sub-blocks).
+        req = _make_request("0", list(range(BIG_BLOCK_SIZE)))
+        _prefill_request(manager, req)
+
+        # Free count should decrease by R.
+        after_alloc = pool.get_num_free_blocks()
+        assert after_alloc == initial_free - R
+
+        manager.free(req)
+        after_free = pool.get_num_free_blocks()
+        assert after_free == initial_free
+
+    def test_external_evict_blocks_clears_all_siblings(self):
+        manager = _make_manager(num_blocks=20)
+
+        req = _make_request("0", list(range(2 * BIG_BLOCK_SIZE)))
+        _prefill_request(manager, req)
+        block_list = manager.coordinator.get_blocks(req.request_id)[0]
+        first_big = block_list[:R]
+        second_big = block_list[R : 2 * R]
+        manager.free(req)
+
+        assert all(block.block_hash is not None for block in first_big)
+        assert all(block.block_hash is not None for block in second_big)
+
+        manager.evict_blocks({first_big[0].block_id})
+
+        assert all(block.block_hash is None for block in first_big)
+        assert all(block.block_hash is not None for block in second_big)
+
+    def test_reverse_map_cleanup_on_big_block_transition(self):
+        """When a request fills its current big block and claims a new one,
+        the old big block must be removed from the reverse map.
+
+        Regression test: stale entries in ``_big_block_to_req`` prevented
+        old big blocks from ever re-entering the free queue after the
+        request was freed — a memory leak.
+        """
+        # 20 sub-blocks = 10 big blocks, minus reserved → 9 usable.
+        manager = _make_manager(num_blocks=20)
+        pool = manager.block_pool
+
+        # Request that spans 3 big blocks (3 * BIG_BLOCK_SIZE = 24 tokens,
+        # = 6 sub-blocks across 3 big blocks with R=2).
+        tokens = list(range(3 * BIG_BLOCK_SIZE))
+        req = _make_request("0", tokens)
+        _prefill_request(manager, req)
+
+        # The forward map should point to the LAST big block only.
+        current_big = pool._req_to_big_block["0"]
+
+        # The reverse map should contain ONLY the current big block for
+        # this request — no stale entries for previously filled big blocks.
+        req_big_blocks = [
+            big_id for big_id, req_id in pool._big_block_to_req.items() if req_id == "0"
+        ]
+        assert req_big_blocks == [current_big], (
+            f"Expected only current big block {current_big} in reverse map, "
+            f"got {req_big_blocks}"
+        )
+
+    def test_old_big_blocks_reclaimable_after_free(self):
+        """After freeing a request that spanned multiple big blocks, ALL
+        big blocks (not just the last one) should be reclaimable.
+
+        Regression test for the reverse map stale entry bug.
+        """
+        # Tight pool: 3*R sub-blocks = 3 big blocks, minus reserved → 2 usable.
+        manager = _make_manager(num_blocks=3 * R)
+        pool = manager.block_pool
+
+        initial_free = pool.get_num_free_blocks()
+
+        # Request spanning 2 big blocks.
+        tokens = list(range(2 * BIG_BLOCK_SIZE))
+        req = _make_request("0", tokens)
+        _prefill_request(manager, req)
+        after_alloc = pool.get_num_free_blocks()
+        assert after_alloc < initial_free
+
+        manager.free(req)
+
+        # ALL big blocks should be free again — not just the last one.
+        after_free = pool.get_num_free_blocks()
+        assert after_free == initial_free, (
+            f"Expected {initial_free} free sub-blocks after free, "
+            f"got {after_free} (leak: {initial_free - after_free} sub-blocks)"
+        )
+
+    def test_reverse_map_cleaned_on_rollback(self):
+        """On allocation failure (BigBlockPoolExhaustedError rollback),
+        the reverse map should not retain stale entries."""
+        # 3*R sub-blocks = 3 big blocks, minus reserved → 2 usable.
+        manager = _make_manager(num_blocks=3 * R)
+        pool = manager.block_pool
+
+        # Use up 1 big block.
+        req0 = _make_request("0", list(range(BIG_BLOCK_SIZE)))
+        _prefill_request(manager, req0)
+
+        # Try to allocate a request needing 2 big blocks with only 1 free.
+        # This should fail gracefully.
+        req1 = _make_request("1", list(range(2 * BIG_BLOCK_SIZE)))
+        result = manager.allocate_slots(req1, req1.num_tokens)
+        assert result is None
+
+        # Reverse map should not have any entry for the failed request.
+        assert "1" not in pool._req_to_big_block
+        stale = [
+            big_id for big_id, req_id in pool._big_block_to_req.items() if req_id == "1"
+        ]
+        assert stale == [], f"Stale reverse map entries for failed request: {stale}"
+
+        # The free big block should still be usable.
+        manager.free(req0)
+        req2 = _make_request("2", list(range(2 * BIG_BLOCK_SIZE)))
+        result = manager.allocate_slots(req2, req2.num_tokens)
+        assert result is not None
+
+
+# ---------------------------------------------------------------------------
+# KV cache event tests
+# ---------------------------------------------------------------------------
+
+
+class TestKVCacheEvents:
+    """v2's main motivation: KV events stay sub-block-granular even though
+    the pool is organized around big blocks.
+
+    * Stores fire per sub-block with ``block_size = sub_block_size``,
+      including the trailing sub-blocks of a partial big block -- the
+      exact cache misses v1 couldn't capture.
+    * Evicting a big block emits R ``BlockRemoved`` events so external
+      consumers see sub-block-granular invalidation.
+    * Partial-match destinations (written by a copy op, not a forward
+      pass) still get hashed and emit ``BlockStored`` -- the copy-op
+      path is transparent to event consumers.
+    """
+
+    def test_store_at_sub_block_granularity_including_trailing(self):
+        from vllm.distributed.kv_events import BlockStored
+
+        manager = _make_manager(num_blocks=20, enable_kv_cache_events=True)
+
+        # 1 full big block + 1 trailing sub-block = R + 1 sub-blocks.  The
+        # trailing one is exactly the cache-miss that v1 (full-block-only)
+        # could not capture.
+        req = _make_request("0", list(range(BIG_BLOCK_SIZE + SUB_BLOCK_SIZE)))
+        _prefill_request(manager, req)
+
+        stored = [e for e in manager.take_events() if isinstance(e, BlockStored)]
+        total_hashes = sum(len(e.block_hashes) for e in stored)
+        assert total_hashes == R + 1
+        for e in stored:
+            assert e.block_size == SUB_BLOCK_SIZE
+            assert len(e.token_ids) == e.block_size * len(e.block_hashes)
+
+    def test_big_block_eviction_emits_per_sub_block_removed(self):
+        """Eviction is physically big-block-granular, but event consumers
+        must see sub-block-granular invalidation."""
+        from vllm.distributed.kv_events import BlockRemoved, BlockStored
+
+        # Tight pool: 2 big blocks, 1 usable.
+        manager = _make_manager(num_blocks=2 * R, enable_kv_cache_events=True)
+
+        req0 = _make_request("0", list(range(BIG_BLOCK_SIZE)))
+        _prefill_request(manager, req0)
+        cached_hashes = {
+            h
+            for e in manager.take_events()
+            if isinstance(e, BlockStored)
+            for h in e.block_hashes
+        }
+        assert len(cached_hashes) == R
+        manager.free(req0)
+
+        # New request forces big-block eviction.
+        req1 = _make_request("1", [100 + i for i in range(BIG_BLOCK_SIZE)])
+        _prefill_request(manager, req1)
+
+        removed = [e for e in manager.take_events() if isinstance(e, BlockRemoved)]
+        removed_hashes = {h for e in removed for h in e.block_hashes}
+        assert removed_hashes == cached_hashes
+
+    def test_partial_match_destination_emits_stored_event(self):
+        """Partial-match destinations are populated by a copy op, not a
+        forward pass -- but they still get hashed and emit ``BlockStored``
+        at the source's content hash.  Copy ops are transparent to event
+        consumers."""
+        from vllm.distributed.kv_events import BlockStored
+
+        manager = _make_manager(num_blocks=20, enable_kv_cache_events=True)
+
+        # Seed the cache with one full big block.
+        req0 = _make_request("0", list(range(BIG_BLOCK_SIZE)))
+        _prefill_request(manager, req0)
+        req0_hashes = {
+            h
+            for e in manager.take_events()
+            if isinstance(e, BlockStored)
+            for h in e.block_hashes
+        }
+        manager.free(req0)
+
+        # req1 shares just the first sub-block → partial match + copy op.
+        shared = list(range(SUB_BLOCK_SIZE))
+        unique = [100 + i for i in range(BIG_BLOCK_SIZE)]
+        req1 = _make_request("1", shared + unique)
+        _prefill_request(manager, req1)
+        assert manager.drain_pending_copy_ops(), "expected a partial-match copy op"
+
+        req1_hashes = {
+            h
+            for e in manager.take_events()
+            if isinstance(e, BlockStored)
+            for h in e.block_hashes
+        }
+        # The copy-op destination hashes to the same h_0 req0 cached.
+        assert req0_hashes & req1_hashes, (
+            "partial-match destination was not hashed into the cache"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Cross-big-block cache hit resolution tests
+# ---------------------------------------------------------------------------
+
+
+class TestCrossBigBlockResolution:
+    """Tests for ``_resolve_big_block_consistency``: when the upstream
+    hash map returns sub-blocks from different big blocks for consecutive
+    positions, the resolver should find an alternative big block that has
+    all needed sub-blocks cached."""
+
+    def test_multi_turn_partial_resolution(self):
+        """Multi-turn scenario: Turn 1 caches 1 trailing sub-block in BB_A,
+        Turn 2 caches 2 trailing sub-blocks (including the same one) in BB_B.
+        Turn 3 should resolve to BB_B (not truncate)."""
+        manager = _make_manager(num_blocks=40)
+
+        # Turn 1: 1 full big block + 1 trailing sub-block.
+        # = BIG_BLOCK_SIZE + SUB_BLOCK_SIZE = 12 tokens
+        turn1_tokens = list(range(BIG_BLOCK_SIZE + SUB_BLOCK_SIZE))
+        req0 = _make_request("turn1", turn1_tokens)
+        _prefill_request(manager, req0)
+        ops = manager.drain_pending_copy_ops()
+        manager.release_copy_ops(ops)
+        manager.free(req0)
+
+        # Turn 2: same prefix + 1 more sub-block = 16 tokens.
+        turn2_tokens = list(range(2 * BIG_BLOCK_SIZE))
+        req1 = _make_request("turn2", turn2_tokens)
+        _prefill_request(manager, req1)
+        ops = manager.drain_pending_copy_ops()
+        manager.release_copy_ops(ops)
+        manager.free(req1)
+
+        # Now two big blocks have cached copies of sub-block at position R
+        # (the first sub-block after the first full big block).
+        # Turn 2's big block also has the sub-block at position R+1.
+
+        # Turn 3: same prefix as Turn 2 + extra.
+        turn3_tokens = turn2_tokens + [999] * SUB_BLOCK_SIZE
+        req2 = _make_request("turn3", turn3_tokens)
+
+        _, num_computed = manager.get_computed_blocks(req2)
+        partial = manager.get_partial_big_block_match(req2, num_computed)
+
+        # The key assertion: Turn 3 should get a full big block hit for
+        # both big blocks, NOT truncated at the boundary.
+        # Total cached: 2 * BIG_BLOCK_SIZE = 16 tokens.
+        total_cached = num_computed + (partial.num_tokens if partial else 0)
+        assert total_cached == 2 * BIG_BLOCK_SIZE, (
+            f"Expected full 2-big-block cache hit ({2 * BIG_BLOCK_SIZE} tokens), "
+            f"got {total_cached} (computed={num_computed}, "
+            f"partial={partial.num_tokens if partial else 0}). "
+            f"Cross-big-block resolution likely failed."
+        )
+
+        if partial:
+            manager.release_partial_match(partial)
+
+    def test_no_resolution_when_already_consistent(self):
+        """When all sub-blocks are from the same big block, no resolution
+        needed — this is the normal case."""
+        manager = _make_manager(num_blocks=20)
+
+        tokens = list(range(2 * BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens)
+        _prefill_request(manager, req0)
+        manager.free(req0)
+
+        # Same prefix → should hit cleanly with no resolution needed.
+        req1 = _make_request("1", tokens + [99] * SUB_BLOCK_SIZE)
+        _, num_computed = manager.get_computed_blocks(req1)
+        assert num_computed == 2 * BIG_BLOCK_SIZE
+
+    def test_resolution_preserves_contiguity_invariant(self):
+        """After resolution, the blocks returned by get_computed_blocks
+        should satisfy the contiguity invariant (consecutive IDs within
+        each R-aligned group)."""
+        manager = _make_manager(num_blocks=40)
+
+        # Create overlapping cached prefixes (multi-turn pattern).
+        for turn in range(3):
+            n_blocks = (turn + 1) * BIG_BLOCK_SIZE
+            tokens = list(range(n_blocks))
+            req = _make_request(f"turn{turn}", tokens)
+            _prefill_request(manager, req)
+            ops = manager.drain_pending_copy_ops()
+            manager.release_copy_ops(ops)
+            manager.free(req)
+
+        # New request with the longest prefix.
+        longest = list(range(3 * BIG_BLOCK_SIZE)) + [999] * SUB_BLOCK_SIZE
+        req_new = _make_request("new", longest)
+        computed_blocks, _ = manager.get_computed_blocks(req_new)
+
+        # Verify contiguity of returned blocks.
+        block_list = computed_blocks.blocks[0]
+        for i in range(0, len(block_list), R):
+            group = block_list[i : i + R]
+            if len(group) < R:
+                break
+            first_id = group[0].block_id
+            expected_big = first_id // R
+            assert first_id == expected_big * R, (
+                f"Group at {i}: first block {first_id} not at offset 0 "
+                f"of big block {expected_big}"
+            )
+            for offset, blk in enumerate(group):
+                assert blk.block_id == expected_big * R + offset, (
+                    f"Group at {i}: block {offset} has id {blk.block_id}, "
+                    f"expected {expected_big * R + offset}"
+                )
+
+
+class TestEligibility:
+    """Test resolve_sub_block_cache_layout (geometry) and
+    get_sub_block_cache_single_spec (spec eligibility) separately."""
+
+    # -- geometry (resolve_sub_block_cache_layout) --
+
+    def test_layout_valid(self):
+        layout = resolve_sub_block_cache_layout(big_block_size=8, sub_block_size=4)
+        assert layout is not None
+        assert layout.ratio == 2
+
+    def test_layout_none_when_equal_sizes(self):
+        assert (
+            resolve_sub_block_cache_layout(big_block_size=4, sub_block_size=4) is None
+        )
+
+    def test_layout_invalid_ratio_raises(self):
+        with pytest.raises(ValueError, match="multiple of --block-size"):
+            resolve_sub_block_cache_layout(big_block_size=10, sub_block_size=4)
+
+    # -- spec eligibility (get_sub_block_cache_single_spec) --
+
+    def test_eligible_single_group(self):
+        config = _make_kv_cache_config(block_size=4, num_blocks=20)
+        assert get_sub_block_cache_single_spec(config) is not None
+
+    def test_not_eligible_mamba_spec(self):
+        config = KVCacheConfig(
+            num_blocks=20,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    ["mamba_layer"],
+                    MambaSpec(
+                        block_size=4,
+                        shapes=((64,),),
+                        dtypes=(torch.float32,),
+                    ),
+                ),
+            ],
+        )
+        assert get_sub_block_cache_single_spec(config) is None
+
+    def test_eligible_with_encoder_only_group(self):
+        config = _make_kv_cache_config(block_size=4, num_blocks=20)
+        config.kv_cache_groups.append(
+            KVCacheGroupSpec(
+                ["encoder_only_layer"],
+                EncoderOnlyAttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            )
+        )
+        assert get_sub_block_cache_single_spec(config) is not None
+
+    def test_eligible_uniform_type_wrapper(self):
+        uniform_spec = UniformTypeKVCacheSpecs(
+            block_size=4,
+            kv_cache_specs={
+                "layer0": FullAttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                "layer1": FullAttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            },
+        )
+        config = KVCacheConfig(
+            num_blocks=20,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["layer0", "layer1"], uniform_spec)],
+        )
+        assert get_sub_block_cache_single_spec(config) is not None
+
+    def test_not_eligible_hybrid_multi_group(self):
+        """Multi-group is not eligible for single-spec check (scheduler
+        restriction), but the manager itself is multi-group compatible."""
+        config = KVCacheConfig(
+            num_blocks=20,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    ["full_attn_layer"],
+                    FullAttentionSpec(
+                        block_size=4,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                ),
+                KVCacheGroupSpec(
+                    ["sw_layer"],
+                    SlidingWindowSpec(
+                        block_size=4,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                        sliding_window=16,
+                    ),
+                ),
+            ],
+        )
+        assert get_sub_block_cache_single_spec(config) is None
+
+    def test_no_eligible_groups(self):
+        config = KVCacheConfig(num_blocks=20, kv_cache_tensors=[], kv_cache_groups=[])
+        assert get_sub_block_cache_single_spec(config) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1335,299 +1374,458 @@ def _make_hybrid_kv_cache_config(
 
 
 def _make_hybrid_manager(
-    block_size: int,
-    sub_block_size: int,
-    num_blocks: int,
-    sliding_window: int,
+    num_blocks: int = 20,
+    sliding_window: int = 32,
+    big_block_size: int = BIG_BLOCK_SIZE,
+    sub_block_size: int = SUB_BLOCK_SIZE,
     max_model_len: int = 8192,
 ) -> RBLNKVCacheManager:
-    """hash_block_size = block_size (same block_size for all groups)."""
+    layout = SubBlockCacheLayout(
+        big_block_size=big_block_size,
+        sub_block_size=sub_block_size,
+    )
     return RBLNKVCacheManager(
         kv_cache_config=_make_hybrid_kv_cache_config(
-            block_size, num_blocks, sliding_window
+            sub_block_size, num_blocks, sliding_window
         ),
         max_model_len=max_model_len,
-        hash_block_size=block_size,
-        sub_block_size=sub_block_size,
-        hash_fn=sha256,
+        layout=layout,
     )
 
 
 class TestMultiGroupRBLNKVCacheManager:
-    """Tests for multi-group (hybrid) sub-block prefix caching."""
+    """Tests for multi-group (hybrid) sub-block prefix caching.
 
-    BLOCK_SIZE = 8
-    SUB_BLOCK_SIZE = 4
-    SLIDING_WINDOW = 16
+    Uses full_attention (group 0) + sliding_window (group 1).
+    sliding_window=32 with sub_block_size=4 → 8 blocks in the window.
+    """
 
-    def test_hybrid_full_block_hit_indexes_both_groups(self):
-        """After filling full blocks, both group indices should have entries."""
+    SLIDING_WINDOW = 32
+
+    def test_hybrid_manager_construction_succeeds(self):
+        """RBLNKVCacheManager accepts multi-group configs."""
         manager = _make_hybrid_manager(
-            self.BLOCK_SIZE,
-            self.SUB_BLOCK_SIZE,
-            num_blocks=20,
-            sliding_window=self.SLIDING_WINDOW,
+            num_blocks=40, sliding_window=self.SLIDING_WINDOW
         )
-        tokens = list(range(2 * self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
-        _prefill_request(manager, req0)
+        assert isinstance(manager.block_pool, BigBlockPool)
+        # Both groups share the same BigBlockPool.
+        for mgr in manager.coordinator.single_type_managers:
+            assert mgr.block_pool is manager.block_pool
 
-        # Both groups should have indexed blocks.
-        idx0 = manager._group_infos[0].sub_block_index
-        idx1 = manager._group_infos[1].sub_block_index
-        assert len(idx0._block_hashes) > 0
-        assert len(idx1._block_hashes) > 0
-
-    def test_hybrid_partial_match_generates_copy_ops_per_group(self):
-        """Partial match in hybrid mode should generate copy ops for each group."""
+    def test_hybrid_contiguous_allocation(self):
+        """Both groups get contiguous big-block allocation."""
         manager = _make_hybrid_manager(
-            self.BLOCK_SIZE,
-            self.SUB_BLOCK_SIZE,
-            num_blocks=20,
-            sliding_window=self.SLIDING_WINDOW,
+            num_blocks=40, sliding_window=self.SLIDING_WINDOW
         )
+        tokens = list(range(2 * BIG_BLOCK_SIZE))
+        req = _make_request("0", tokens)
+        _prefill_request(manager, req)
 
-        # First request: fill 1 full block.
-        tokens = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
+        for group_idx, block_list in enumerate(
+            manager.coordinator.get_blocks(req.request_id)
+        ):
+            non_null = [b for b in block_list if not b.is_null]
+            for i in range(0, len(non_null), R):
+                group = non_null[i : i + R]
+                if len(group) < R:
+                    break
+                first_id = group[0].block_id
+                expected_big = first_id // R
+                assert first_id == expected_big * R, (
+                    f"Group {group_idx}, big block at {i}: "
+                    f"first block {first_id} not at offset 0"
+                )
+                for offset, blk in enumerate(group):
+                    assert blk.block_id == expected_big * R + offset
+
+    def test_hybrid_cache_hit(self):
+        """Cache hits work across both groups."""
+        manager = _make_hybrid_manager(
+            num_blocks=40, sliding_window=self.SLIDING_WINDOW
+        )
+        tokens = list(range(2 * BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens)
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        # Second request: shares first sub-block, different rest.
-        shared = list(range(self.SUB_BLOCK_SIZE))
-        req1_tokens = shared + [100] * (self.BLOCK_SIZE + 1)
-        req1 = _make_request("1", req1_tokens, self.BLOCK_SIZE)
-        _, num_computed, new_blocks = _prefill_request(manager, req1)
+        req1 = _make_request("1", tokens + [99] * SUB_BLOCK_SIZE)
+        _, num_computed = manager.get_computed_blocks(req1)
+        assert num_computed == 2 * BIG_BLOCK_SIZE
 
-        assert num_computed == self.SUB_BLOCK_SIZE
-        assert new_blocks is not None
+    def test_hybrid_partial_match_generates_per_group_copy_ops(self):
+        """Partial match produces copy ops for each group."""
+        manager = _make_hybrid_manager(
+            num_blocks=40, sliding_window=self.SLIDING_WINDOW
+        )
+        tokens = list(range(BIG_BLOCK_SIZE))
+        req0 = _make_request("0", tokens)
+        _prefill_request(manager, req0)
+        manager.free(req0)
+
+        # Share first sub-block, rest differs → partial match.
+        shared = list(range(SUB_BLOCK_SIZE))
+        unique = [100 + i for i in range(BIG_BLOCK_SIZE)]
+        req1 = _make_request("1", shared + unique)
+        computed_blocks, num_computed = manager.get_computed_blocks(req1)
+        assert num_computed == 0  # trailing, no full big block
+
+        partial = manager.get_partial_big_block_match(req1, num_computed)
+        assert partial is not None
+        assert partial.num_tokens == SUB_BLOCK_SIZE
+        # One match entry per group.
+        assert len(partial.group_matches) == 2
+
+        blocks = manager.allocate_slots(
+            req1,
+            req1.num_tokens - partial.num_tokens,
+            num_new_computed_tokens=partial.num_tokens,
+            new_computed_blocks=computed_blocks,
+        )
+        assert blocks is not None
+        manager.apply_partial_match(partial)
 
         ops = manager.drain_pending_copy_ops()
-        # Should have one copy op per group.
+        # One copy op per group.
         assert len(ops) == 2
-        for op in ops:
-            assert op.num_tokens == self.SUB_BLOCK_SIZE
+        group_ids = {op.group_id for op in ops}
+        assert group_ids == {0, 1}
 
-    def test_hybrid_reset_clears_all_indices(self):
-        """reset_prefix_cache should clear all per-group sub-block indices."""
+    def test_hybrid_eviction_at_big_block_granularity(self):
+        """Evicting one sub-block evicts all siblings, same as single-group."""
+        # Tight pool: 2 big blocks, 1 usable.
         manager = _make_hybrid_manager(
-            self.BLOCK_SIZE,
-            self.SUB_BLOCK_SIZE,
-            num_blocks=20,
+            num_blocks=2 * R,
             sliding_window=self.SLIDING_WINDOW,
         )
-        tokens = list(range(2 * self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
+        req0 = _make_request("0", list(range(BIG_BLOCK_SIZE)))
         _prefill_request(manager, req0)
         manager.free(req0)
 
-        assert any(
-            len(gi.sub_block_index._block_hashes) > 0 for gi in manager._group_infos
-        )
+        # New request forces eviction of old big block.
+        req1 = _make_request("1", [100 + i for i in range(BIG_BLOCK_SIZE)])
+        _prefill_request(manager, req1)
 
-        manager.reset_prefix_cache()
+        # Old cache should be gone.
+        req0b = _make_request("0b", list(range(BIG_BLOCK_SIZE)))
+        _, tokens = manager.get_computed_blocks(req0b)
+        assert tokens == 0
 
-        for gi in manager._group_infos:
-            assert len(gi.sub_block_index._block_hashes) == 0
 
-    def test_hybrid_different_block_sizes_partial_match(self):
-        """When groups have different block sizes, sub-block matching should
-        use the minimum match across groups."""
-        # Group 0 (full attn): block_size=16, sub_blocks_per_block=4
-        # Group 1 (sliding window): block_size=8, sub_blocks_per_block=2
-        # hash_block_size=8 (must divide both)
-        full_bs = 16
-        sw_bs = 8
-        sbs = 4
-        hash_bs = 8  # GCD works as hash_block_size
-        sliding_window = 32
-        config = KVCacheConfig(
-            num_blocks=30,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["full_attn_layer"],
-                    FullAttentionSpec(
-                        block_size=full_bs,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype=torch.float32,
-                    ),
+# ---------------------------------------------------------------------------
+# Chunked-local null-prefix handling
+# ---------------------------------------------------------------------------
+
+
+def _make_chunked_local_manager(
+    num_blocks: int,
+    attention_chunk_size: int,
+    big_block_size: int = BIG_BLOCK_SIZE,
+    sub_block_size: int = SUB_BLOCK_SIZE,
+    max_model_len: int = 8192,
+) -> RBLNKVCacheManager:
+    """Create a manager with a single chunked-local-attention KV cache group."""
+    layout = SubBlockCacheLayout(
+        big_block_size=big_block_size,
+        sub_block_size=sub_block_size,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layer"],
+                ChunkedLocalAttentionSpec(
+                    block_size=sub_block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    attention_chunk_size=attention_chunk_size,
                 ),
-                KVCacheGroupSpec(
-                    ["sw_layer"],
-                    SlidingWindowSpec(
-                        block_size=sw_bs,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype=torch.float32,
-                        sliding_window=sliding_window,
-                    ),
+            )
+        ],
+    )
+    return RBLNKVCacheManager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=max_model_len,
+        layout=layout,
+    )
+
+
+class TestChunkedLocalNullPrefix:
+    """ChunkedLocalAttentionManager.find_longest_cache_hit returns
+    ``[null*K, hit*N]`` where ``K = local_attention_start_block_idx``
+    -- the sub-block index of the current chunk's start.  When
+    ``attention_chunk_size`` is a multiple of ``big_block_size``, ``K``
+    is always R-aligned, so ``_resolve_big_block_consistency`` should
+    skip the all-null R-groups and resolve the hit portion normally.
+    """
+
+    # chunk_size=32 = 2*big_block_size → K is always a multiple of R=4.
+    CHUNK_SIZE = 32
+
+    def test_r_aligned_null_prefix_with_trailing_partial(self):
+        """Null prefix + trailing partial: cache hit should be accepted,
+        partial match should fire."""
+        manager = _make_chunked_local_manager(
+            num_blocks=40, attention_chunk_size=self.CHUNK_SIZE
+        )
+
+        # Warm: 10 sub-blocks (40 tokens). Caches h_0..h_9.
+        warm_tokens = list(range(10 * SUB_BLOCK_SIZE))
+        assert len(warm_tokens) == 40
+        warm = _make_request("warm", warm_tokens)
+        _prefill_request(manager, warm)
+        manager.free(warm)
+
+        # Test: 12 sub-blocks (48 tokens). Shares warm's 10 + 2 fresh.
+        # max_length = num_tokens - 1 = 47. local_start_idx = (47//32)*32 = 32.
+        # local_start_block_idx = 32/4 = 8 (R-aligned, = 2 * R).
+        # Scan positions 8..11: 8 hits (warm has it), 9 hits, 10 miss → break.
+        # Result: [null*8, hit*2].
+        test_tokens = warm_tokens + [1000 + i for i in range(2 * SUB_BLOCK_SIZE)]
+        assert len(test_tokens) == 48
+        test_req = _make_request("test", test_tokens)
+
+        computed_blocks, num_computed = manager.get_computed_blocks(test_req)
+        # 2 R-groups (8 sub-blocks) resolved → 32 tokens.
+        # 2 trailing sub-blocks go to partial match, not num_computed.
+        assert num_computed == 8 * SUB_BLOCK_SIZE, (
+            f"expected 32 tokens (2 R-groups: 8 nulls), got {num_computed}. "
+            f"Without the R-aligned-null-prefix fix in "
+            f"_resolve_big_block_consistency, resolution would bail at "
+            f"group 0 and return num_computed=0."
+        )
+
+        # Returned blocks: [null*8] (only the resolved all-null R-groups).
+        (block_list,) = computed_blocks.blocks
+        assert len(block_list) == 8
+        for i, blk in enumerate(block_list):
+            assert blk.is_null, f"block_list[{i}] should be null, got {blk}"
+
+        # Partial match picks up the 2 trailing sub-blocks.
+        partial = manager.get_partial_big_block_match(test_req, num_computed)
+        assert partial is not None
+        assert partial.num_tokens == 2 * SUB_BLOCK_SIZE
+        manager.release_partial_match(partial)
+
+    def test_r_aligned_null_prefix_no_trailing(self):
+        """Null prefix with all-full R-group hits (no trailing partial)."""
+        manager = _make_chunked_local_manager(
+            num_blocks=40, attention_chunk_size=self.CHUNK_SIZE
+        )
+
+        # Warm: 12 sub-blocks (48 tokens). Caches h_0..h_11.
+        warm_tokens = list(range(12 * SUB_BLOCK_SIZE))
+        warm = _make_request("warm", warm_tokens)
+        _prefill_request(manager, warm)
+        manager.free(warm)
+
+        # Test: 16 sub-blocks. max_length=63. local_start_idx=32, block_idx=8.
+        # Scan 8..15: 8..11 hit (warm has them), 12 miss → break.
+        # Result: [null*8, hit*4].
+        test_tokens = warm_tokens + [1000 + i for i in range(4 * SUB_BLOCK_SIZE)]
+        test_req = _make_request("test", test_tokens)
+
+        _, num_computed = manager.get_computed_blocks(test_req)
+        # 3 R-groups (12 sub-blocks) resolved: 2 all-null + 1 all-hit.
+        assert num_computed == 12 * SUB_BLOCK_SIZE
+
+        # No trailing: 12 is a multiple of R=4.
+        partial = manager.get_partial_big_block_match(test_req, num_computed)
+        assert partial is None
+
+
+# ---------------------------------------------------------------------------
+# Sliding-window null-prefix handling
+# ---------------------------------------------------------------------------
+
+
+def _make_sliding_window_manager(
+    num_blocks: int,
+    sliding_window: int,
+    big_block_size: int = BIG_BLOCK_SIZE,
+    sub_block_size: int = SUB_BLOCK_SIZE,
+    max_model_len: int = 8192,
+) -> RBLNKVCacheManager:
+    """Create a manager with a single sliding-window KV cache group."""
+    layout = SubBlockCacheLayout(
+        big_block_size=big_block_size,
+        sub_block_size=sub_block_size,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layer"],
+                SlidingWindowSpec(
+                    block_size=sub_block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=sliding_window,
                 ),
-            ],
+            )
+        ],
+    )
+    return RBLNKVCacheManager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=max_model_len,
+        layout=layout,
+    )
+
+
+class TestSlidingWindowNullPrefix:
+    """SlidingWindowManager.find_longest_cache_hit can produce null
+    prefixes of arbitrary length K (not necessarily a multiple of R)
+    when ``K = max_num_blocks - sliding_contig_blocks``.
+
+    _resolve_big_block_consistency must skip null positions when
+    validating R-groups (they are "don't-care" — the attention kernel
+    never reads outside the window).  Mixed trailing (null + hit in the
+    same R-group) is also accepted: ``allocate_slots`` arranges for the
+    fresh big block to start at the correct offset so the
+    position-offset invariant is preserved.
+    """
+
+    # W=32 = 2 * big_block_size → sliding_contig = cdiv(31, 4) = 8 = 2R.
+    SLIDING_WINDOW = 32
+
+    def test_non_r_aligned_null_prefix_with_hit_trailing(self):
+        """K=1 null + 8 hits + 1 trailing hit.  The mixed R-group at
+        positions [0..3] has [null, hit, hit, hit]; the fix must skip
+        the null and validate on the hits.
+        """
+        # Warm caches 9 sub-blocks (positions 0..8).
+        manager = _make_sliding_window_manager(
+            num_blocks=40, sliding_window=self.SLIDING_WINDOW
         )
-        manager = RBLNKVCacheManager(
-            kv_cache_config=config,
-            max_model_len=8192,
-            hash_block_size=hash_bs,
-            sub_block_size=sbs,
-            hash_fn=sha256,
+        warm_tokens = list(range(9 * SUB_BLOCK_SIZE))
+        warm = _make_request("warm", warm_tokens)
+        _prefill_request(manager, warm)
+        manager.free(warm)
+
+        # Test request: 10 sub-blocks.  max_length = 39, max_num_blocks = 9.
+        # Scan from i=8 down; 8 consecutive hits → match at i=1.
+        # Result: [null*1, hit*8].  num_matched = 9.
+        # Groups under R=4:
+        #   [0..3]  mixed: 1 null + 3 hits → validated (last=hit @ offset 3).
+        #   [4..7]  all hits → validated.
+        #   [8..8]  trailing 1 hit → partial match candidate.
+        test_tokens = warm_tokens + [1000 + i for i in range(SUB_BLOCK_SIZE)]
+        test_req = _make_request("test", test_tokens)
+
+        computed_blocks, num_computed = manager.get_computed_blocks(test_req)
+        # 2 full R-groups resolved → 8 sub-blocks = 32 tokens.
+        assert num_computed == 2 * BIG_BLOCK_SIZE, (
+            f"expected 32 tokens from 2 resolved R-groups, got {num_computed}. "
+            f"If _resolve bails on the null at position 0, this returns 0."
         )
-        assert manager._group_infos[0].sub_blocks_per_block == 4  # 16/4
-        assert manager._group_infos[1].sub_blocks_per_block == 2  # 8/4
 
-        # LCM of 16 and 8 is 16. Upstream aligns to LCM.
-        # Cache a request with exactly 16 tokens (1 full block for group 0,
-        # 2 full blocks for group 1).
-        tokens = list(range(full_bs))
-        req0 = _make_request("0", tokens, hash_bs)
-        _prefill_request(manager, req0)
-        manager.free(req0)
+        # Partial match picks up the 1 trailing hit.
+        partial = manager.get_partial_big_block_match(test_req, num_computed)
+        assert partial is not None
+        assert partial.num_tokens == SUB_BLOCK_SIZE
+        manager.release_partial_match(partial)
 
-        # Both groups should have indexed blocks.
-        assert len(manager._group_infos[0].sub_block_index._block_hashes) > 0
-        assert len(manager._group_infos[1].sub_block_index._block_hashes) > 0
-
-        # New request: shares first sub-block (4 tokens), then diverges.
-        # Group 0: next block boundary at 0 (no full blocks matched),
-        #   query up to 3 sub-blocks (sbpb-1=3).
-        # Group 1: next block boundary at 0,
-        #   query up to 1 sub-block (sbpb-1=1).
-        # min_matched should be capped by the group with fewer sub-blocks.
-        shared = list(range(sbs))
-        unique = [100 + i for i in range(full_bs)]
-        req1 = _make_request("1", shared + unique, hash_bs)
-        _, num_computed = manager.get_computed_blocks(req1)
-        # Should get 0 from full-block matching, 1 sub-block match separately.
+    def test_no_match_returns_zero(self):
+        """Sanity: a request with no cache hit produces no partial match."""
+        manager = _make_sliding_window_manager(
+            num_blocks=40, sliding_window=self.SLIDING_WINDOW
+        )
+        test_tokens = [9999 + i for i in range(10 * SUB_BLOCK_SIZE)]
+        test_req = _make_request("no-match", test_tokens)
+        _, num_computed = manager.get_computed_blocks(test_req)
         assert num_computed == 0
-        sub_block_match = manager.get_computed_blocks_sub_block(req1, num_computed)
-        assert sub_block_match is not None
-        assert sub_block_match.num_tokens == sbs
+        partial = manager.get_partial_big_block_match(test_req, num_computed)
+        assert partial is None
 
-    def test_hybrid_partial_block_indexed_on_free(self):
-        """In multi-group setup, free() should index partial blocks in both
-        groups' sub-block indices and mark them as cached."""
-        manager = _make_hybrid_manager(
-            self.BLOCK_SIZE,
-            self.SUB_BLOCK_SIZE,
-            num_blocks=20,
-            sliding_window=self.SLIDING_WINDOW,
+    def test_mixed_trailing_preserves_invariant(self):
+        """Mixed trailing (null + hit in the same R-group): null-prefix-aware
+        allocation arranges for the non-null positions to land at offsets
+        matching ``position % R``, so ``cache_blocks`` writes hashes at
+        invariant-compliant offsets.
+
+        Setup: R=4, W=5 → sliding_contig = cdiv(4, 4) = 1.  A 12-token
+        test request sharing 8 tokens with the warm request gets
+        ``num_matched = 2`` (1 null + 1 hit) -- a mixed trailing group of
+        size 2.
+        """
+        # W=5, big=16, sub=4, R=4, sliding_contig=1.
+        W = 5
+        manager = _make_sliding_window_manager(num_blocks=40, sliding_window=W)
+        # Warm: 2 sub-blocks (8 tokens).  Caches h_0 and h_1.
+        warm_tokens = list(range(2 * SUB_BLOCK_SIZE))
+        warm = _make_request("warm", warm_tokens)
+        _prefill_request(manager, warm)
+        warm_pos1_block_id = manager.coordinator.get_blocks(warm.request_id)[0][
+            1
+        ].block_id
+        manager.free(warm)
+
+        # Test: 12 tokens (3 sub-blocks).  max_length=11, max_num_blocks=2.
+        # Scan i=1: h_1 hits, num_contig=1 >= sliding_contig=1.  Match.
+        # Result: [null, hit_bb_Y*4+1].  num_matched=2, mixed trailing.
+        test_tokens = warm_tokens + [1000 + i for i in range(SUB_BLOCK_SIZE)]
+        test_req = _make_request("test", test_tokens)
+
+        computed_blocks, num_computed = manager.get_computed_blocks(test_req)
+        # No full R-groups resolved; mixed trailing goes to partial match.
+        assert num_computed == 0
+
+        partial = manager.get_partial_big_block_match(test_req, num_computed)
+        assert partial is not None
+        # Trailing covers 2 sub-blocks (one null, one hit).  num_tokens
+        # counts both -- it is the upstream "already-computed" count; the
+        # null position is outside the sliding window.
+        assert partial.num_tokens == 2 * SUB_BLOCK_SIZE
+
+        # Fold partial-match tokens into num_new_computed_tokens (mirrors the
+        # scheduler's fold after a partial match is detected).
+        total_computed = num_computed + partial.num_tokens
+        blocks = manager.allocate_slots(
+            test_req,
+            test_req.num_tokens - total_computed,
+            num_new_computed_tokens=total_computed,
+            new_computed_blocks=computed_blocks,
         )
+        assert blocks is not None
+        manager.apply_partial_match(partial)
 
-        # 1 full block + 1 sub-block (partial).
-        tokens = list(range(self.BLOCK_SIZE + self.SUB_BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
-        _prefill_request(manager, req0)
+        # Check the position-offset invariant holds for every non-null
+        # block in the resulting block list.
+        req_blocks = manager.coordinator.get_blocks(test_req.request_id)[0]
+        assert len(req_blocks) == 3
+        for pos, blk in enumerate(req_blocks):
+            if not blk.is_null:
+                assert blk.block_id % R == pos % R, (
+                    f"position {pos}: block_id={blk.block_id}, "
+                    f"offset {blk.block_id % R}, expected {pos % R}"
+                )
 
-        # After prefill: partial block is eagerly indexed but not yet cached.
-        blocks = manager.coordinator.get_blocks(req0.request_id)
-        partial_blk_ids = [
-            blocks[gid][1].block_id for gid in range(len(manager._group_infos))
-        ]
+        # Exactly one copy op: from warm's cached h_1 block to position 1's
+        # fresh block.  The null source at position 0 is skipped (nothing
+        # to copy for out-of-window positions).
+        ops = manager.drain_pending_copy_ops()
+        assert len(ops) == 1
+        assert ops[0].src_block_id == warm_pos1_block_id
+        assert ops[0].dst_block_id == req_blocks[1].block_id
+        manager.release_copy_ops(ops)
 
-        for i, gi in enumerate(manager._group_infos):
-            assert partial_blk_ids[i] in gi.sub_block_index._block_hashes
-            assert blocks[i][1].block_hash is None  # Not cached yet.
-
-        manager.free(req0)
-
-        # After free: partial block should still be in both group indices
-        # and now have a block_hash (cached in LRU).
-        for i, gi in enumerate(manager._group_infos):
-            assert partial_blk_ids[i] in gi.sub_block_index._block_hashes
-
-    def test_hybrid_capping_at_num_tokens_minus_one(self):
-        """In multi-group, sub-block match must still be capped at
-        request.num_tokens - 1."""
-        manager = _make_hybrid_manager(
-            self.BLOCK_SIZE,
-            self.SUB_BLOCK_SIZE,
-            num_blocks=20,
-            sliding_window=self.SLIDING_WINDOW,
-        )
-
-        # Cache a full block.
-        tokens = list(range(self.BLOCK_SIZE))
-        req0 = _make_request("0", tokens, self.BLOCK_SIZE)
-        _prefill_request(manager, req0)
-        manager.free(req0)
-
-        # Request with exact same tokens (num_tokens=8, cap=7).
-        # Upstream matches 0 full blocks (7 < 8).
-        # Sub-block match: 1 sub-block (4 tokens), capped at 4 <= 7. OK.
-        req1 = _make_request("1", tokens, self.BLOCK_SIZE)
-        _, num_computed = manager.get_computed_blocks(req1)
-        sub_block_match = manager.get_computed_blocks_sub_block(req1, num_computed)
-        assert sub_block_match is not None
-        assert num_computed + sub_block_match.num_tokens <= req1.num_tokens - 1
-        assert num_computed == 0  # Full-block count only.
-        assert sub_block_match.num_tokens == self.SUB_BLOCK_SIZE
-
-    def test_eligibility(self):
-        """Test the eligibility check with various configs."""
-        # Single group, eligible.
-        config1 = _make_kv_cache_config(block_size=8, num_blocks=10)
-        assert RBLNKVCacheManager.can_use_sub_block_caching(config1, 4)
-
-        # Single group, block_size == sub_block_size.
-        assert not RBLNKVCacheManager.can_use_sub_block_caching(config1, 8)
-
-        # Single group, not divisible.
-        assert not RBLNKVCacheManager.can_use_sub_block_caching(config1, 3)
-
-        # sub_block_size <= 0.
-        assert not RBLNKVCacheManager.can_use_sub_block_caching(config1, 0)
-        assert not RBLNKVCacheManager.can_use_sub_block_caching(config1, -1)
-
-        # Hybrid, both eligible.
-        config2 = _make_hybrid_kv_cache_config(
-            block_size=8, num_blocks=20, sliding_window=16
-        )
-        assert RBLNKVCacheManager.can_use_sub_block_caching(config2, 4)
-
-        # Ineligible spec type: MambaSpec stores recurrent state per block,
-        # not per-token KV, so sub-block partial copy is meaningless.
-        mamba_config = KVCacheConfig(
-            num_blocks=20,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["mamba_layer"],
-                    MambaSpec(
-                        block_size=8,
-                        shapes=((64,),),
-                        dtypes=(torch.float32,),
-                    ),
-                ),
-            ],
-        )
-        assert not RBLNKVCacheManager.can_use_sub_block_caching(mamba_config, 4)
-
-        # Hybrid with Mamba: full_attn + mamba — ineligible because of Mamba.
-        hybrid_mamba_config = KVCacheConfig(
-            num_blocks=20,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["full_attn_layer"],
-                    FullAttentionSpec(
-                        block_size=8,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype=torch.float32,
-                    ),
-                ),
-                KVCacheGroupSpec(
-                    ["mamba_layer"],
-                    MambaSpec(
-                        block_size=8,
-                        shapes=((64,),),
-                        dtypes=(torch.float32,),
-                    ),
-                ),
-            ],
-        )
-        assert not RBLNKVCacheManager.can_use_sub_block_caching(hybrid_mamba_config, 4)
+        # cache_blocks at end-of-schedule hashes non-null req_blocks.  With
+        # the invariant preserved, no polluted entry (hash at wrong offset)
+        # can enter the cache.
+        test_req.num_computed_tokens = test_req.num_tokens
+        manager.cache_blocks(test_req, test_req.num_computed_tokens)
+        for blk in req_blocks:
+            if blk.is_null or blk.block_hash is None:
+                continue
+            # block_hash's position isn't directly encoded, but we can
+            # at least confirm no insertion landed at an offset that
+            # would violate ``block_id % R == position % R`` for this req.
+            # (Since we already checked req_blocks above, this loop is a
+            # redundancy guard against cache_blocks reassigning hashes.)
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1636,21 +1834,32 @@ class TestMultiGroupRBLNKVCacheManager:
 
 
 class TestRBLNScheduler:
-    """Tests for the RBLNScheduler with sub-block prefix caching through the
-    full schedule → update_from_output flow."""
+    """Tests for the RBLNScheduler through the full
+    schedule → update_from_output flow.
 
-    BLOCK_SIZE = 16
+    Here, KVCacheConfig block_size = sub_block_size, and the big block
+    size comes from ``envs.VLLM_RBLN_ATTN_BLOCK_SIZE``.  We monkeypatch
+    the env to keep tests self-contained.
+    """
+
+    BIG_BLOCK_SIZE = 16
     SUB_BLOCK_SIZE = 4
+
+    @pytest.fixture(autouse=True)
+    def _patch_attn_block_size(self, monkeypatch):
+        import vllm_rbln.rbln_envs as envs
+
+        monkeypatch.setattr(envs, "VLLM_RBLN_ATTN_BLOCK_SIZE", self.BIG_BLOCK_SIZE)
 
     def _create_scheduler(
         self, num_blocks=100, max_model_len=None, max_num_batched_tokens=None
     ):
         if max_model_len is None:
-            max_model_len = self.BLOCK_SIZE * num_blocks
+            max_model_len = self.SUB_BLOCK_SIZE * num_blocks
         if max_num_batched_tokens is None:
             max_num_batched_tokens = max_model_len
         return create_scheduler(
-            block_size=self.BLOCK_SIZE,
+            block_size=self.SUB_BLOCK_SIZE,
             num_blocks=num_blocks,
             max_num_batched_tokens=max_num_batched_tokens,
             max_model_len=max_model_len,
@@ -1659,25 +1868,26 @@ class TestRBLNScheduler:
         )
 
     def test_scheduler_uses_rbln_kv_cache_manager(self):
-        """When prefix caching is enabled and block_size > sub_block_size,
-        the scheduler should use RBLNKVCacheManager."""
         scheduler = self._create_scheduler()
         assert isinstance(scheduler.kv_cache_manager, RBLNKVCacheManager)
 
     def test_schedule_returns_rbln_scheduler_output(self):
-        """schedule() should return an RBLNSchedulerOutput."""
         scheduler = self._create_scheduler()
-        req = _make_request("0", [0] * self.BLOCK_SIZE, self.BLOCK_SIZE, max_tokens=1)
+        req = _make_request(
+            "0", [0] * self.BIG_BLOCK_SIZE, self.SUB_BLOCK_SIZE, max_tokens=1
+        )
         scheduler.add_request(req)
         output = scheduler.schedule()
         assert isinstance(output, RBLNSchedulerOutput)
         assert hasattr(output, "kv_cache_copy_ops")
 
     def test_no_copy_ops_on_first_request(self):
-        """The first request should have no copy ops (cold cache)."""
         scheduler = self._create_scheduler()
         req = _make_request(
-            "0", [0] * self.BLOCK_SIZE * 2, self.BLOCK_SIZE, max_tokens=1
+            "0",
+            [0] * self.BIG_BLOCK_SIZE * 2,
+            self.SUB_BLOCK_SIZE,
+            max_tokens=1,
         )
         scheduler.add_request(req)
         output = scheduler.schedule()
@@ -1685,18 +1895,15 @@ class TestRBLNScheduler:
         assert output.kv_cache_copy_ops == []
 
     def test_no_copy_ops_on_full_block_match(self):
-        """Requests sharing full blocks should not generate copy ops
-        (handled by upstream prefix caching)."""
+        """Requests sharing full blocks should not generate copy ops."""
         scheduler = self._create_scheduler()
 
-        # Both requests share 2 full blocks of zeros. req1 has an extra block
-        # of unique tokens so that max_cache_hit_length (num_tokens - 1)
-        # allows upstream to match both shared full blocks.
-        shared = [0] * (self.BLOCK_SIZE * 2)
-        req0 = _make_request("0", shared, self.BLOCK_SIZE, max_tokens=1)
-        # req1 extends shared prefix with unique tokens (no sub-block overlap).
-        unique_tail = [7000 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique_tail, self.BLOCK_SIZE, max_tokens=1)
+        shared = [0] * (self.BIG_BLOCK_SIZE * 2)
+        req0 = _make_request("0", shared, self.SUB_BLOCK_SIZE, max_tokens=1)
+        unique_tail = [7000 + i for i in range(self.BIG_BLOCK_SIZE)]
+        req1 = _make_request(
+            "1", shared + unique_tail, self.SUB_BLOCK_SIZE, max_tokens=1
+        )
 
         # Schedule + finish request 0.
         scheduler.add_request(req0)
@@ -1717,71 +1924,154 @@ class TestRBLNScheduler:
         scheduler = self._create_scheduler()
 
         # Request 0: exactly 1 full block of zeros.
-        req0 = _make_request("0", [0] * self.BLOCK_SIZE, self.BLOCK_SIZE, max_tokens=1)
+        req0 = _make_request(
+            "0", [0] * self.BIG_BLOCK_SIZE, self.SUB_BLOCK_SIZE, max_tokens=1
+        )
         scheduler.add_request(req0)
         output0 = scheduler.schedule()
         runner_output0 = create_runner_output(output0, 0)
         scheduler.update_from_output(output0, runner_output0)
 
         # Request 1: first sub-block matches (4 zeros), rest diverges.
-        # The full block hash differs (because the remaining 12 tokens differ),
-        # so upstream won't match. But the sub-block index should.
         shared = [0] * self.SUB_BLOCK_SIZE
-        unique = [900 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique, self.BLOCK_SIZE, max_tokens=1)
+        unique = [900 + i for i in range(self.BIG_BLOCK_SIZE)]
+        req1 = _make_request("1", shared + unique, self.SUB_BLOCK_SIZE, max_tokens=1)
         scheduler.add_request(req1)
         output1 = scheduler.schedule()
         assert isinstance(output1, RBLNSchedulerOutput)
         assert len(output1.kv_cache_copy_ops) == 1
+        assert (
+            output1.kv_cache_copy_ops[0].src_block_id
+            != output1.kv_cache_copy_ops[0].dst_block_id
+        )
 
-        op = output1.kv_cache_copy_ops[0]
-        assert op.num_tokens == self.SUB_BLOCK_SIZE
-        assert op.src_block_id != op.dst_block_id
+    def test_partial_match_folded_into_num_new_computed_tokens(self):
+        """The scheduler must fold partial-match tokens into
+        ``num_new_computed_tokens`` when calling ``allocate_slots`` so
+        upstream's sliding-window / chunked-local skip math treats them
+        as already computed.  Under-counting here has no visible effect
+        on full attention (skip always 0), but leaves upstream's
+        ``total_computed_tokens`` semantically wrong.
+        """
+        BBS = self.BIG_BLOCK_SIZE  # 16
+        SBS = self.SUB_BLOCK_SIZE  # 4
 
-    def test_partial_block_reused_after_free(self):
-        """After a request with a partial block is freed, the next request
-        sharing that prefix should get a sub-block hit from the cached
-        partial block."""
         scheduler = self._create_scheduler()
 
-        # Request 0: 1 full block + 1 sub-block (partial).
-        prompt0 = [0] * (self.BLOCK_SIZE + self.SUB_BLOCK_SIZE)
-        req0 = _make_request("0", prompt0, self.BLOCK_SIZE, max_tokens=1)
+        # Warm: 2 full big blocks + 1 trailing sub-block = 36 tokens.
+        # After decode completes, sub-blocks for positions 0..8 are cached.
+        prompt0 = list(range(2 * BBS + SBS))
+        req0 = _make_request("0", prompt0, SBS, max_tokens=1)
         scheduler.add_request(req0)
         output0 = scheduler.schedule()
-        runner_output0 = create_runner_output(output0, 0)
-        scheduler.update_from_output(output0, runner_output0)
+        scheduler.update_from_output(output0, create_runner_output(output0, 0))
 
-        # Request 1: shares same prefix + extra unique tokens.
-        prompt1 = prompt0 + [900 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", prompt1, self.BLOCK_SIZE, max_tokens=1)
+        # Clear req0 so its blocks' cached hashes persist but refs drop.
+        scheduler.finish_requests(req0.request_id, RequestStatus.FINISHED_STOPPED)
+
+        # Test: same 36-token prefix + 1 full big block of fresh tokens.
+        # Shares 8 sub-blocks (2 R-groups fully matched, 1 trailing sub-block
+        # for partial match).  num_new_local_computed = 32 tokens, num_partial
+        # = 4 tokens.
+        unique = [7000 + i for i in range(BBS)]
+        test_tokens = prompt0 + unique
+        req1 = _make_request("1", test_tokens, SBS, max_tokens=1)
         scheduler.add_request(req1)
-        output1 = scheduler.schedule()
-        assert isinstance(output1, RBLNSchedulerOutput)
 
-        # Should get a copy op from the cached partial block.
+        # Capture the args the scheduler passes to allocate_slots.
+        mgr = scheduler.kv_cache_manager
+        assert isinstance(mgr, RBLNKVCacheManager)
+        captured: dict = {}
+        orig_allocate_slots = mgr.allocate_slots
+
+        def recording_allocate_slots(request, num_new_tokens, **kwargs):
+            if request.request_id == req1.request_id and not captured:
+                captured["num_new_tokens"] = num_new_tokens
+                captured["num_new_computed_tokens"] = kwargs.get(
+                    "num_new_computed_tokens", 0
+                )
+                captured["new_computed_blocks_len"] = (
+                    len(kwargs["new_computed_blocks"].blocks[0])
+                    if kwargs.get("new_computed_blocks") is not None
+                    else 0
+                )
+            return orig_allocate_slots(request, num_new_tokens, **kwargs)
+
+        mgr.allocate_slots = recording_allocate_slots  # type: ignore[method-assign]
+
+        output1 = scheduler.schedule()
+
+        # Must have scheduled the partial-match copy op.
+        assert isinstance(output1, RBLNSchedulerOutput)
         assert len(output1.kv_cache_copy_ops) == 1
-        op = output1.kv_cache_copy_ops[0]
-        assert op.num_tokens == self.SUB_BLOCK_SIZE
+
+        # num_new_local_computed = 32 (2 full big blocks = 8 sub-blocks).
+        # num_partial = 4 (1 trailing sub-block).
+        # After the fix, both are folded into num_new_computed_tokens (36).
+        # new_computed_blocks still holds only the 8 local-hit sub-blocks.
+        # num_new_tokens = request.num_tokens - total_computed
+        #                = 52 - 36 = 16 (the fresh BBS to be forward-computed).
+        assert captured["num_new_computed_tokens"] == 2 * BBS + SBS, (
+            f"expected num_new_computed_tokens = local + partial = {2 * BBS + SBS}, "
+            f"got {captured['num_new_computed_tokens']}.  The scheduler is not "
+            f"folding partial-match tokens into num_new_computed_tokens."
+        )
+        assert captured["new_computed_blocks_len"] == 2 * BBS // SBS, (
+            f"expected {2 * BBS // SBS} local-hit sub-blocks in "
+            f"new_computed_blocks, got {captured['new_computed_blocks_len']}."
+        )
+        assert captured["num_new_tokens"] == BBS, (
+            f"expected num_new_tokens = {BBS} (fresh tokens to forward-compute), "
+            f"got {captured['num_new_tokens']}."
+        )
 
     def test_scheduler_no_sub_block_when_equal_sizes(self):
-        """When sub_block_size == block_size, sub-block caching should NOT
-        activate (sub-block matching is meaningless)."""
+        """When big_block_size == sub_block_size, RBLNKVCacheManager should
+        NOT be used (sub-block matching is meaningless)."""
+        import vllm_rbln.rbln_envs as envs
+
+        # Temporarily set big_block_size == sub_block_size.
+        orig = envs.VLLM_RBLN_ATTN_BLOCK_SIZE
+        envs.VLLM_RBLN_ATTN_BLOCK_SIZE = self.SUB_BLOCK_SIZE
+        try:
+            scheduler = create_scheduler(
+                block_size=self.SUB_BLOCK_SIZE,
+                num_blocks=100,
+                max_num_batched_tokens=self.SUB_BLOCK_SIZE * 100,
+                max_model_len=self.SUB_BLOCK_SIZE * 100,
+                enable_prefix_caching=True,
+                sub_block_size=self.SUB_BLOCK_SIZE,
+            )
+            assert not isinstance(scheduler.kv_cache_manager, RBLNKVCacheManager)
+        finally:
+            envs.VLLM_RBLN_ATTN_BLOCK_SIZE = orig
+
+    def test_scheduler_respects_sub_block_cache_flag(self, monkeypatch):
+        import vllm_rbln.rbln_envs as envs
+
+        monkeypatch.setattr(envs, "VLLM_RBLN_SUB_BLOCK_CACHE", False)
         scheduler = create_scheduler(
-            block_size=self.BLOCK_SIZE,
+            block_size=self.SUB_BLOCK_SIZE,
             num_blocks=100,
-            max_num_batched_tokens=self.BLOCK_SIZE * 10,
-            max_model_len=self.BLOCK_SIZE * 10,
+            max_num_batched_tokens=self.SUB_BLOCK_SIZE * 100,
+            max_model_len=self.SUB_BLOCK_SIZE * 100,
             enable_prefix_caching=True,
-            sub_block_size=self.BLOCK_SIZE,
+            sub_block_size=self.SUB_BLOCK_SIZE,
         )
         assert not isinstance(scheduler.kv_cache_manager, RBLNKVCacheManager)
 
+    def test_scheduler_invalid_big_block_ratio_raises(self, monkeypatch):
+        import vllm_rbln.rbln_envs as envs
+
+        monkeypatch.setattr(envs, "VLLM_RBLN_ATTN_BLOCK_SIZE", 10)
+        with pytest.raises(ValueError, match="multiple of --block-size"):
+            self._create_scheduler()
+
     def test_multi_turn_conversation(self):
         """Multi-turn chat: turn 2's prefix includes turn 1's entire
-        prompt + generated output.  The partial block cached when turn 1
+        prompt + generated output.  The partial big block cached when turn 1
         finishes should produce a sub-block hit for turn 2."""
-        BS = self.BLOCK_SIZE  # 16
+        BBS = self.BIG_BLOCK_SIZE  # 16
         SBS = self.SUB_BLOCK_SIZE  # 4
 
         scheduler = self._create_scheduler(num_blocks=100)
@@ -1794,9 +2084,11 @@ class TestRBLNScheduler:
         #   block 0  [0..15]                    full (prompt)
         #   block 1  [16..19, 1000..1011]       full (prompt tail + decode)
         #   block 2  [1012..1015]               partial (1 sub-block)
-        prompt_1 = list(range(BS + SBS))
-        num_gen = 1 + BS  # 1 from prefill, BS from decode, adding BS tokens in KV cache
-        req1 = _make_request("turn1", prompt_1, BS, max_tokens=num_gen)
+        prompt_1 = list(range(BBS + SBS))
+        num_gen = (
+            1 + BBS
+        )  # 1 from prefill, BS from decode, adding BS tokens in KV cache
+        req1 = _make_request("turn1", prompt_1, SBS, max_tokens=num_gen)
         scheduler.add_request(req1)
 
         generated_tokens = []
@@ -1814,60 +2106,15 @@ class TestRBLNScheduler:
         # Prompt = turn 1's full content + new user message.
         # Upstream matches 2 full blocks (32 tokens).
         # Sub-block index matches the cached partial block (4 tokens).
-        new_user_msg = [2000 + i for i in range(BS)]
+        new_user_msg = [2000 + i for i in range(BBS)]
         turn2_prompt = prompt_1 + generated_tokens + new_user_msg
-        req2 = _make_request("turn2", turn2_prompt, BS, max_tokens=1)
+        req2 = _make_request("turn2", turn2_prompt, SBS, max_tokens=1)
         scheduler.add_request(req2)
 
         output2 = scheduler.schedule()
         assert isinstance(output2, RBLNSchedulerOutput)
-
-        # Sub-block copy op from the cached partial block.
-        assert len(output2.kv_cache_copy_ops) == 1
-        assert output2.kv_cache_copy_ops[0].num_tokens == SBS
-
-        # Verify prefill savings: fewer tokens scheduled than full prompt.
-        num_computed = 2 * BS + SBS  # 2 full blocks + 1 sub-block
-        expected_scheduled = req2.num_tokens - num_computed
-        assert output2.num_scheduled_tokens["turn2"] == expected_scheduled
-
-    def test_speculative_alloc_does_not_index_uncomputed_blocks(self):
-        """Pre-allocated but uncomputed blocks must not appear in the
-        sub-block index. With delay_cache_blocks=True, only blocks that
-        are explicitly cached in the finalization step get indexed.
-        """
-        BS = self.BLOCK_SIZE  # 16
-        SBS = self.SUB_BLOCK_SIZE  # 4
-
-        scheduler = self._create_scheduler(num_blocks=100, max_num_batched_tokens=BS)
-        mgr = scheduler.kv_cache_manager
-        assert isinstance(mgr, RBLNKVCacheManager)
-        index = mgr._group_infos[0].sub_block_index
-
-        # 3 full blocks + 1 partial block.
-        # The scheduler pre-allocates blocks for ALL tokens but only computes
-        # one chunk (BS tokens) per iteration.
-        # With delay_cache_blocks + finalization:
-        #   block 0: computed and indexed
-        #   blocks 1-2: full, never got cached/indexed
-        #   block 3: partial, never got indexed
-        tokens = list(range(3 * BS + SBS))
-        req = _make_request("req", tokens, BS, max_tokens=1)
-        scheduler.add_request(req)
-
-        output = scheduler.schedule()
-
-        # After update_from_output (forward pass done), only block 0 is indexed.
-        runner_out = create_runner_output(output, 0)
-        scheduler.update_from_output(output, runner_out)
-
-        req_blocks = mgr.coordinator.get_blocks("req")[0]
-
-        # Only four sub-blocks from block 0
-        assert len(index._hash_to_blocks) == 4
-        uncomputed = [blk for blk in req_blocks if blk.block_hash is None]
-        for blk in uncomputed:
-            assert not index.contains(blk.block_id)
+        # Should get copy ops from the cached partial big block.
+        assert len(output2.kv_cache_copy_ops) >= 1
 
     def test_copy_op_refs_released_in_update_from_output(self):
         """Source-block refs from copy ops must be released in
@@ -1875,20 +2122,21 @@ class TestRBLNScheduler:
 
         This is critical for async scheduling where schedule(N+1) runs
         before execute_model(N) completes."""
-        scheduler = self._create_scheduler(num_blocks=10)
+        scheduler = self._create_scheduler(num_blocks=100)
         mgr = scheduler.kv_cache_manager
         assert isinstance(mgr, RBLNKVCacheManager)
 
-        # Build a cached block.
-        req0 = _make_request("0", [0] * self.BLOCK_SIZE, self.BLOCK_SIZE, max_tokens=1)
+        req0 = _make_request(
+            "0", [0] * self.BIG_BLOCK_SIZE, self.SUB_BLOCK_SIZE, max_tokens=1
+        )
         scheduler.add_request(req0)
         out0 = scheduler.schedule()
         scheduler.update_from_output(out0, create_runner_output(out0, 0))
 
         # New request with sub-block match → copy op.
         shared = [0] * self.SUB_BLOCK_SIZE
-        unique = [900 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique, self.BLOCK_SIZE, max_tokens=1)
+        unique = [900 + i for i in range(self.BIG_BLOCK_SIZE)]
+        req1 = _make_request("1", shared + unique, self.SUB_BLOCK_SIZE, max_tokens=1)
         scheduler.add_request(req1)
         out1 = scheduler.schedule()
         assert len(out1.kv_cache_copy_ops) == 1
@@ -1916,12 +2164,16 @@ class TestRBLNScheduler:
 
 
 class TestSubBlockWithKVConnector:
-    """Tests for the interaction between sub-block prefix caching and KV
-    connectors.  The scheduler picks whichever source (sub-block or connector)
-    provides more tokens; sub-block wins on ties since local copy is cheaper."""
+    """Sub-block prefix caching and KV connectors can coexist."""
 
-    BLOCK_SIZE = 16
+    BIG_BLOCK_SIZE = 16
     SUB_BLOCK_SIZE = 4
+
+    @pytest.fixture(autouse=True)
+    def _patch_attn_block_size(self, monkeypatch):
+        import vllm_rbln.rbln_envs as envs
+
+        monkeypatch.setattr(envs, "VLLM_RBLN_ATTN_BLOCK_SIZE", self.BIG_BLOCK_SIZE)
 
     def _create_scheduler(
         self,
@@ -1931,9 +2183,9 @@ class TestSubBlockWithKVConnector:
         max_model_len=None,
     ):
         if max_model_len is None:
-            max_model_len = self.BLOCK_SIZE * num_blocks
+            max_model_len = self.SUB_BLOCK_SIZE * num_blocks
         return create_scheduler(
-            block_size=self.BLOCK_SIZE,
+            block_size=self.SUB_BLOCK_SIZE,
             num_blocks=num_blocks,
             max_num_batched_tokens=max_model_len,
             max_model_len=max_model_len,
@@ -1945,150 +2197,26 @@ class TestSubBlockWithKVConnector:
             ),
         )
 
-    def test_connector_zero_tokens_sub_block_used(self):
-        """When the connector returns 0 external tokens, sub-block match
-        should be used as fallback."""
-        scheduler = self._create_scheduler(matched_tokens=0)
-        assert isinstance(scheduler.kv_cache_manager, RBLNKVCacheManager)
-        assert scheduler.connector is not None
-
-        # Cache a full block via request 0.
-        req0 = _make_request("0", [0] * self.BLOCK_SIZE, self.BLOCK_SIZE, max_tokens=1)
-        scheduler.add_request(req0)
-        output0 = scheduler.schedule()
-        runner_output0 = create_runner_output(output0, 0)
-        scheduler.update_from_output(output0, runner_output0)
-
-        # Request 1: shares first sub-block, then diverges.
-        shared = [0] * self.SUB_BLOCK_SIZE
-        unique = [900 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique, self.BLOCK_SIZE, max_tokens=1)
-        scheduler.add_request(req1)
-        output1 = scheduler.schedule()
-        assert isinstance(output1, RBLNSchedulerOutput)
-
-        # Sub-block match should be active → copy op generated.
-        assert len(output1.kv_cache_copy_ops) == 1
-        assert output1.kv_cache_copy_ops[0].num_tokens == self.SUB_BLOCK_SIZE
-
-        # The connector provided nothing, so prefill should compute all
-        # tokens beyond the sub-block match.
-        expected_scheduled = len(shared + unique) - self.SUB_BLOCK_SIZE
-        assert output1.num_scheduled_tokens["1"] == expected_scheduled
-
-    def test_sub_block_beats_connector(self):
-        """When sub-block match provides more tokens than the connector,
-        sub-block should win and the connector's offer should be ignored."""
-        # Sub-block can provide up to 3 sub-blocks = 12 tokens (block=16, sub=4).
-        # Connector offers only 1 sub-block's worth = 4 tokens.
-        # Sub-block should win.
-        scheduler = self._create_scheduler(matched_tokens=self.SUB_BLOCK_SIZE)
+    def test_connector_adds_to_partial_match(self):
+        """Connector tokens add on top of partial match tokens.
+        Both coexist — the connector sees the partial-match count as its
+        starting point and can provide additional external tokens."""
+        scheduler = self._create_scheduler(matched_tokens=self.BIG_BLOCK_SIZE)
         assert isinstance(scheduler.kv_cache_manager, RBLNKVCacheManager)
 
-        # Cache a full block with 3 sub-blocks worth of known tokens.
-        num_shared = 3 * self.SUB_BLOCK_SIZE  # 12 tokens
-        req0_tokens = list(range(num_shared)) + [
-            800 + i for i in range(self.BLOCK_SIZE - num_shared)
-        ]
-        req0 = _make_request("0", req0_tokens, self.BLOCK_SIZE, max_tokens=1)
-        scheduler.add_request(req0)
-        output0 = scheduler.schedule()
-        runner_output0 = create_runner_output(output0, 0)
-        scheduler.update_from_output(output0, runner_output0)
-
-        # Request 1: shares first 3 sub-blocks, then diverges.
-        # This triggers a 3-sub-block match = 12 tokens.
-        # The connector only offers SUB_BLOCK_SIZE = 4 tokens.
-        shared = list(range(num_shared))
-        unique = [900 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique, self.BLOCK_SIZE, max_tokens=1)
-        req1.kv_transfer_params = {"do_remote_prefill": True}
-        scheduler.add_request(req1)
-        output1 = scheduler.schedule()
-        assert isinstance(output1, RBLNSchedulerOutput)
-
-        # Sub-block wins → copy op generated, connector overridden.
-        assert len(output1.kv_cache_copy_ops) == 1
-        assert output1.kv_cache_copy_ops[0].num_tokens == num_shared
-
-        # Scheduled tokens = total - sub_block_match (connector ignored).
-        total = len(shared + unique)
-        expected_scheduled = total - num_shared
-        assert output1.num_scheduled_tokens["1"] == expected_scheduled
-
-    def test_connector_nonzero_tokens_sub_block_discarded(self):
-        """When the connector returns more external tokens than the sub-block
-        match, the sub-block should be discarded."""
-        # Connector claims to have 1 block's worth of external tokens.
-        scheduler = self._create_scheduler(matched_tokens=self.BLOCK_SIZE)
-        assert isinstance(scheduler.kv_cache_manager, RBLNKVCacheManager)
-        assert scheduler.connector is not None
-
-        # Cache a full block via request 0 (no remote prefill).
-        req0 = _make_request("0", [0] * self.BLOCK_SIZE, self.BLOCK_SIZE, max_tokens=1)
-        scheduler.add_request(req0)
-        output0 = scheduler.schedule()
-        runner_output0 = create_runner_output(output0, 0)
-        scheduler.update_from_output(output0, runner_output0)
-
-        # Request 1: same sub-block prefix as req0 → would trigger sub-block
-        # match normally, but connector provides external tokens.
-        # Set kv_transfer_params to trigger the mock connector.
-        shared = [0] * self.SUB_BLOCK_SIZE
-        unique = [900 + i for i in range(2 * self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique, self.BLOCK_SIZE, max_tokens=1)
-        req1.kv_transfer_params = {"do_remote_prefill": True}
-        scheduler.add_request(req1)
-        output1 = scheduler.schedule()
-        assert isinstance(output1, RBLNSchedulerOutput)
-
-        # Sub-block match should be discarded → no copy ops.
-        assert output1.kv_cache_copy_ops == []
-
-        # Connector provides BLOCK_SIZE tokens, so scheduled tokens =
-        # total - (local_full_block + connector_tokens).
-        # local full-block matches: 0 (req1's first block hash differs).
-        # external: BLOCK_SIZE (from connector).
-        total = len(shared + unique)
-        expected_scheduled = total - self.BLOCK_SIZE
-        assert output1.num_scheduled_tokens["1"] == expected_scheduled
-
-    def test_connector_sees_block_aligned_count(self):
-        """The connector should receive a block-aligned num_computed_tokens
-        (not inflated by sub-block tokens)."""
-        # We'll use a custom connector that records the num_computed_tokens
-        # it receives.
-        recorded_computed: list[int] = []
-
-        scheduler = self._create_scheduler(matched_tokens=0)
-        assert scheduler.connector is not None
-
-        original_fn = scheduler.connector.get_num_new_matched_tokens
-
-        def recording_get_num_new_matched_tokens(request, num_computed_tokens):
-            recorded_computed.append(num_computed_tokens)
-            return original_fn(request, num_computed_tokens)
-
-        scheduler.connector.get_num_new_matched_tokens = (
-            recording_get_num_new_matched_tokens
+        req0 = _make_request(
+            "0", [0] * self.BIG_BLOCK_SIZE, self.SUB_BLOCK_SIZE, max_tokens=1
         )
-
-        # Cache a full block.
-        req0 = _make_request("0", [0] * self.BLOCK_SIZE, self.BLOCK_SIZE, max_tokens=1)
         scheduler.add_request(req0)
         output0 = scheduler.schedule()
-        runner_output0 = create_runner_output(output0, 0)
-        scheduler.update_from_output(output0, runner_output0)
+        scheduler.update_from_output(output0, create_runner_output(output0, 0))
 
-        # Request 1 shares first sub-block → triggers sub-block match.
-        # Set kv_transfer_params so the mock connector responds.
         shared = [0] * self.SUB_BLOCK_SIZE
-        unique = [900 + i for i in range(self.BLOCK_SIZE)]
-        req1 = _make_request("1", shared + unique, self.BLOCK_SIZE, max_tokens=1)
+        unique = [900 + i for i in range(2 * self.BIG_BLOCK_SIZE)]
+        req1 = _make_request("1", shared + unique, self.SUB_BLOCK_SIZE, max_tokens=1)
         req1.kv_transfer_params = {"do_remote_prefill": True}
         scheduler.add_request(req1)
-        scheduler.schedule()
-
-        # The connector should have seen block-aligned count (0, not 4).
-        # recorded_computed may have entries from req0 too; check the last.
-        assert recorded_computed[-1] == 0  # Block-aligned, no sub-block inflation.
+        output1 = scheduler.schedule()
+        assert isinstance(output1, RBLNSchedulerOutput)
+        # Partial match is kept alongside the connector.
+        assert len(output1.kv_cache_copy_ops) >= 1

@@ -12,7 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
+
+import vllm_rbln.rbln_envs as envs
+
 from .utils import create_requests, create_runner_output, create_scheduler
+
+# These tests exercise the normal KVCacheManager prefix caching path
+# (not sub-block caching).  Disable sub-block caching so that
+# RBLNKVCacheManager is not activated.
+pytestmark = pytest.mark.usefixtures("_disable_sub_block_cache")
+
+
+@pytest.fixture(autouse=True)
+def _disable_sub_block_cache(monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_RBLN_SUB_BLOCK_CACHE", False)
 
 
 def test_basic():

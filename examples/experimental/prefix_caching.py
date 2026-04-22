@@ -15,12 +15,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from dataclasses import asdict
 from time import perf_counter
 
 from vllm import LLM, EngineArgs, SamplingParams
-from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.v1.metrics.reader import Counter, Metric
+
+if "VLLM_RBLN_ATTN_BLOCK_SIZE" in os.environ:
+    ATTN_BLOCK_SIZE = int(os.environ["VLLM_RBLN_ATTN_BLOCK_SIZE"])
+else:
+    ATTN_BLOCK_SIZE = 1024
+    os.environ["VLLM_RBLN_ATTN_BLOCK_SIZE"] = str(ATTN_BLOCK_SIZE)
+
+os.environ.setdefault("VLLM_RBLN_SUB_BLOCK_CACHE", "1")
 
 # Common prefix.
 prefix = """
@@ -208,41 +216,14 @@ def main():
         max_num_batched_tokens=128,
         num_gpu_blocks_override=32,
     )
-    # Can't directly pass this value due to validation
-    args.block_size = 1024  # type: ignore
-
-    # Create an LLM without prefix caching as a baseline.
-    args.enable_prefix_caching = False
-    regular_llm = LLM(**asdict(args))
-
-    print("Results without `enable_prefix_caching`")
-
-    outputs, regular_generate_time_s = timed_generate(
-        regular_llm, prompts, sampling_params
-    )
-    print(f"regular generate() execution time: {regular_generate_time_s:.3f} seconds")
-
-    regular_generated_texts = []
-    # Print the outputs.
-    print("-" * 50)
-    for output in outputs:
-        prompt = get_prompt_without_prefix(output.prompt)
-        generated_text = output.outputs[0].text
-        regular_generated_texts.append(generated_text)
-        print(f"Prompt: {prompt!r}\nGenerated text: {generated_text!r}")
-        print("-" * 50)
-
-    # Destroy the LLM object and free up the GPU memory.
-    del regular_llm
-    try:
-        cleanup_dist_env_and_memory()
-    except RuntimeError as e:
-        # ignore error when not using torch-rbln
-        if "Cannot access accelerator device when none is available" not in str(e):
-            raise
 
     # Create an LLM with prefix caching enabled.
     args.enable_prefix_caching = True
+    # --block-size is the logical sub-block size; the attention kernel still
+    # uses VLLM_RBLN_ATTN_BLOCK_SIZE when sub-block caching is enabled.
+    args.block_size = 128
+    args.num_gpu_blocks_override = 32 * (ATTN_BLOCK_SIZE // args.block_size)
+
     prefix_cached_llm = LLM(**asdict(args))
 
     # Warmup so that the shared prompt's KV cache is computed.
@@ -277,15 +258,6 @@ def main():
         cached_generated_texts.append(generated_text)
         print(f"Prompt: {prompt!r}\nGenerated text: {generated_text!r}")
         print("-" * 50)
-
-    # Compare the results and display the speedup
-    generated_same = all(
-        [
-            regular_generated_texts[i] == cached_generated_texts[i]
-            for i in range(len(prompts))
-        ]
-    )
-    print(f"Generated answers are the same: {generated_same}")
 
     print(f"Prefix cache queried tokens during cached generate(): {prefix_queries}")
     print(f"Prefix cache hit tokens during cached generate(): {prefix_hits}")

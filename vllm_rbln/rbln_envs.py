@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     VLLM_RBLN_AUTO_PORT: bool = True
     VLLM_RBLN_MOE_REDUCE_SCATTER: bool = False
     VLLM_RBLN_SUB_BLOCK_CACHE: bool = True
+    VLLM_RBLN_ATTN_BLOCK_SIZE: int = 4096
 
 
 def get_dp_impl() -> str:
@@ -267,9 +268,14 @@ environment_variables = {
         lambda: os.environ.get("RBLN_PROFILER", "False").lower() in ("true", "1")
     ),
     # Enable sub-block prefix caching.
-    # Sub-block size equals max_num_batched_tokens (prefill chunk size).
+    # When disabled, --block-size is used directly throughout the pipeline.
     "VLLM_RBLN_SUB_BLOCK_CACHE": lambda: (
         os.environ.get("VLLM_RBLN_SUB_BLOCK_CACHE", "True").lower() in ("true", "1")
+    ),
+    # Big block size for the full-attention kernel when sub-block prefix
+    # caching is enabled. Must be a multiple of --block-size.
+    "VLLM_RBLN_ATTN_BLOCK_SIZE": lambda: int(
+        os.environ.get("VLLM_RBLN_ATTN_BLOCK_SIZE", 4096)
     ),
 }
 

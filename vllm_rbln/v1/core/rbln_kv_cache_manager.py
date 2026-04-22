@@ -19,37 +19,34 @@ See docs/sub_block_prefix_caching.md for design overview and rationale.
 
 from __future__ import annotations
 
+import contextlib
 import logging
-from collections.abc import Callable, Sequence
+from collections import OrderedDict
+from collections.abc import Generator, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
-    generate_block_hash_extra_keys,
-    hash_block_tokens,
-    make_block_hash_with_group_id,
-    need_extra_keys,
-)
+from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
+    EncoderOnlyAttentionSpec,
     FullAttentionSpec,
+    KVCacheConfig,
     KVCacheSpec,
     SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
 )
 
 from vllm_rbln.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
-    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
 # Attention spec types whose KV cache stores per-token data and can be
-# partially copied at sub-block granularity.  Types NOT in this set (e.g.
-# MambaSpec — stores recurrent state per block, not per-token KV) are
-# incompatible with sub-block caching.
+# partially copied at sub-block granularity.
 _SUB_BLOCK_ELIGIBLE_SPECS: tuple[type[KVCacheSpec], ...] = (
     FullAttentionSpec,  # includes MLAAttentionSpec (subclass)
     SlidingWindowSpec,
@@ -59,145 +56,500 @@ _SUB_BLOCK_ELIGIBLE_SPECS: tuple[type[KVCacheSpec], ...] = (
 logger = init_logger(__name__)
 
 
-@dataclass
-class KVCacheCopyOp:
-    """Describes a sub-block KV cache copy from a cached block to a new block."""
-
-    group_id: int
-    # NOTE: While pending, it holds a ref count of the source block to prevent eviction.
-    src_block_id: int
-    dst_block_id: int
-    # Number of tokens to copy (= num_matched_sub_blocks * sub_block_size).
-    num_tokens: int
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
 
 
-class SubBlockHasher:
-    """Computes chained sub-block hashes from token IDs.
+@dataclass(frozen=True)
+class SubBlockCacheLayout:
+    """Resolved geometry for sub-block prefix caching."""
 
-    Uses the same ``hash_block_tokens`` as upstream, but at sub-block
-    granularity.  When a *request* is provided, per-sub-block
-    ``extra_keys`` (cache_salt, LoRA, multimodal, prompt_embeds) are
-    mixed in, mirroring upstream full-block hashing.
+    big_block_size: int
+    sub_block_size: int
+
+    @property
+    def ratio(self) -> int:
+        return self.big_block_size // self.sub_block_size
+
+
+def resolve_sub_block_cache_layout(
+    *,
+    big_block_size: int,
+    sub_block_size: int,
+) -> SubBlockCacheLayout | None:
+    """Validate geometry and return the sub-block cache layout.
+
+    Returns ``None`` when ``big_block_size == sub_block_size`` (sub-block
+    caching provides no benefit).  Raises ``ValueError`` for invalid
+    geometry (non-positive sizes, big not a multiple of sub).
+
+    This is a pure geometry check.  Feature flags and KV cache spec
+    eligibility are the caller's responsibility.
+    """
+
+    if big_block_size <= 0:
+        raise ValueError(
+            "VLLM_RBLN_ATTN_BLOCK_SIZE must be greater than 0 when "
+            "sub-block prefix caching is enabled."
+        )
+
+    if big_block_size < sub_block_size:
+        raise ValueError(
+            f"VLLM_RBLN_ATTN_BLOCK_SIZE ({big_block_size}) must be greater "
+            f"than or equal to --block-size ({sub_block_size})."
+        )
+
+    if big_block_size == sub_block_size:
+        return None
+
+    if big_block_size % sub_block_size != 0:
+        raise ValueError(
+            f"VLLM_RBLN_ATTN_BLOCK_SIZE ({big_block_size}) must be a multiple "
+            f"of --block-size ({sub_block_size})."
+        )
+
+    return SubBlockCacheLayout(
+        big_block_size=big_block_size,
+        sub_block_size=sub_block_size,
+    )
+
+
+def get_sub_block_cache_candidate_specs(
+    kv_cache_config: KVCacheConfig,
+) -> tuple[KVCacheSpec, ...] | None:
+    """Return candidate non-encoder specs, or ``None`` if any group is unsupported.
+
+    Encoder-only groups are ignored because they do not allocate KV cache.
+    UniformTypeKVCacheSpecs is treated as a single candidate when its wrapped
+    per-layer specs are all sub-block eligible.
+    """
+
+    candidate_specs: list[KVCacheSpec] = []
+    for group in kv_cache_config.kv_cache_groups:
+        spec = group.kv_cache_spec
+        if isinstance(spec, EncoderOnlyAttentionSpec):
+            continue
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            wrapped_specs = tuple(spec.kv_cache_specs.values())
+            if not wrapped_specs:
+                return None
+            if not all(
+                isinstance(wrapped_spec, _SUB_BLOCK_ELIGIBLE_SPECS)
+                for wrapped_spec in wrapped_specs
+            ):
+                return None
+            spec = wrapped_specs[0]
+        if not isinstance(spec, _SUB_BLOCK_ELIGIBLE_SPECS):
+            return None
+        candidate_specs.append(spec)
+    return tuple(candidate_specs)
+
+
+def get_sub_block_cache_single_spec(
+    kv_cache_config: KVCacheConfig,
+) -> KVCacheSpec | None:
+    """Return the single eligible non-encoder KV cache spec, if one exists."""
+
+    candidate_specs = get_sub_block_cache_candidate_specs(kv_cache_config)
+    if candidate_specs is None or len(candidate_specs) != 1:
+        return None
+    return candidate_specs[0]
+
+
+# ---------------------------------------------------------------------------
+# BigBlockPool
+# ---------------------------------------------------------------------------
+
+
+def _is_in_free_queue(block: KVCacheBlock) -> bool:
+    """Check if a block is in the upstream FreeKVCacheBlockQueue.
+
+    After ``remove()``, both prev/next pointers are set to ``None``.
+    Blocks in the queue always have at least one non-None pointer
+    (connected to neighbors or the fake head/tail sentinels).
+    """
+    return block.prev_free_block is not None or block.next_free_block is not None
+
+
+class BigBlockPoolExhaustedError(Exception):
+    """Raised when a big-block-aware allocation cannot be satisfied."""
+
+
+class BigBlockPool(BlockPool):
+    """Block pool managing sub-blocks with big-block contiguity constraints.
+
+    Physical memory is organized as *big blocks*, each containing *R*
+    contiguous sub-blocks.  Sub-block *i* lives at
+    ``big_block[i // R]``, offset ``i % R``.
+
+    **Allocation invariant**: each request's consecutive sub-blocks come
+    from the same big block.  When the current big block is full, a new
+    one is allocated.
+
+    **Position-offset invariant**: within a request's block list, the
+    sub-block at position ``N`` lives at offset ``N % R`` of its
+    containing big block -- i.e. ``block_id % R == N % R``.  This is what
+    makes cross-big-block cache-hit resolution work: a cached sub-block
+    carrying the position-chained hash ``h_N`` is guaranteed to sit at
+    offset ``N % R``, so siblings at other offsets of the anchor's big
+    block correspond to positions whose ``% R`` matches those offsets.
+    Maintained by (a) sequential offset-0 allocation for new requests
+    with no null prefix, and (b) null-prefix-aware first-claim offset
+    (see ``request_context`` ``first_block_offset``) when a sliding-window
+    or chunked-local null prefix shifts the correspondence.
+
+    **Free queue invariant**: a non-null sub-block is in ``free_block_queue``
+    ↔ its big block is in ``_free_big_blocks``.
+    Sub-blocks enter/leave the upstream free queue only as a complete big-block.
+
+    Maintaing the free queue invariant breaks an implicit upstream invariant
+    ``ref_cnt == 0 ↔ in free_block_queue``.
+    Specifically, a sub-block can have ``ref_cnt == 0`` yet NOT be in
+    ``free_block_queue`` (e.g. one sub-block freed while its sibling still has
+    ref_cnt > 0). However, upstream does not exploit that property, so it's
+    fine to break it.
+
+    **Eviction**: at big-block granularity via ``_claim_big_block``.
+    ``_free_big_blocks`` maintains LRU ordering.
     """
 
     def __init__(
         self,
-        hash_fn: Callable,
-        sub_block_size: int,
-    ) -> None:
-        self.hash_fn = hash_fn
-        self.sub_block_size = sub_block_size
+        num_big_blocks: int,
+        sub_blocks_per_big_block: int,
+        enable_caching: bool,
+        hash_block_size: int,
+        enable_kv_cache_events: bool = False,
+        metrics_collector: KVCacheMetricsCollector | None = None,
+    ):
+        self._num_big_blocks = num_big_blocks
+        self._R = sub_blocks_per_big_block
+        num_sub_blocks = num_big_blocks * sub_blocks_per_big_block
 
-    def hash_tokens(
-        self,
-        token_ids: Sequence[int],
-        *,
-        parent_hash: BlockHash | None = None,
-        num_hashed_tokens: int = 0,
-        request: Request | None = None,
-        start_mm_idx: int = 0,
-    ) -> tuple[list[BlockHash], int]:
-        """Return sub-block hashes for *full* sub-blocks in ``token_ids``.
+        # Initialize upstream BlockPool with all sub-blocks.
+        super().__init__(
+            num_gpu_blocks=num_sub_blocks,
+            enable_caching=enable_caching,
+            hash_block_size=hash_block_size,
+            enable_kv_cache_events=enable_kv_cache_events,
+            metrics_collector=metrics_collector,
+        )
 
-        Args:
-            token_ids: Full token sequence of the request.
-            parent_hash: Hash of the last sub-block before the range we
-                are hashing (``None`` for the very first sub-block).
-            num_hashed_tokens: Number of tokens already hashed (i.e. the
-                start offset into ``token_ids``).
-            request: When provided and the request carries extra hash
-                keys (LoRA, cache_salt, multimodal, prompt_embeds),
-                those keys are mixed into each sub-block hash.
-            start_mm_idx: Starting multimodal feature index for
-                incremental hashing with multimodal requests.
+        # --- Reserve big block 0 (contains the null block) ---
+        # The null block is self.blocks[0].  Sub-blocks 1..R-1 in big
+        # block 0 are permanently removed from the free queue and marked
+        # null so they're never allocated or cached.
+        for offset in range(1, self._R):
+            block = self.blocks[offset]
+            self.free_block_queue.remove(block)
+            block.is_null = True
 
-        Returns:
-            ``(hashes, mm_idx)`` — list of ``BlockHash`` values (one
-            per full sub-block) and the updated multimodal index.
+        # --- Per big-block tracking ---
+        # Count of sub-blocks with ref_cnt > 0 in each big block.
+        self._big_block_refcount: list[int] = [0] * num_big_blocks
+        self._big_block_refcount[0] = self._R  # big block 0 is reserved
+
+        # LRU-ordered free queue of big blocks (first = LRU, last = MRU).
+        # A big block is in this queue iff: big_id != 0, refcount == 0,
+        # and not claimed by any request.  See the free queue invariant
+        # in the class docstring.
+        self._free_big_blocks: OrderedDict[int, None] = OrderedDict()
+        for big_id in range(1, num_big_blocks):
+            self._free_big_blocks[big_id] = None
+
+        # --- Per-request allocation state ---
+        self._req_to_big_block: dict[str, int] = {}
+        self._req_to_next_offset: dict[str, int] = {}
+        # Reverse map: big_id → request_id for O(1) claimed-check.
+        self._big_block_to_req: dict[int, str] = {}
+
+        # See ``request_context()``.
+        self._current_request_id: str | None = None
+        # Offset within the first big block claimed for the current request.
+        # Non-zero when a sliding-window / chunked-local null prefix shifts
+        # the position-to-offset correspondence; see
+        # ``RBLNKVCacheManager.allocate_slots``.  Sub-blocks at offsets
+        # ``[0 .. _first_block_offset - 1]`` of that big block are left
+        # dead (never referenced by the request, never hashed).
+        self._first_block_offset: int = 0
+
+    # -- request context -----------------------------------------------------
+
+    @contextlib.contextmanager
+    def request_context(
+        self, request_id: str, first_block_offset: int
+    ) -> Generator[None]:
+        """Set the current request for contiguous big-block allocation.
+
+        We need this because ``get_new_blocks`` and ``get_num_free_blocks``
+        should refer to the current request ID but they don't take it as an
+        argument.
+
+        ``first_block_offset`` shifts the start offset of the first big
+        block claimed for this request (null-prefix-aware allocation).
+        Has no effect once the request already has a big block.
         """
-        # Based on upstream request_block_hasher() in get_request_block_hasher().
+        assert 0 <= first_block_offset < self._R
+        self._current_request_id = request_id
+        self._first_block_offset = first_block_offset
+        try:
+            yield
+        finally:
+            self._current_request_id = None
+            self._first_block_offset = 0
 
-        sbs = self.sub_block_size
-        hashes: list[BlockHash] = []
-        use_extra = request is not None and need_extra_keys(request)
-        # NOTE: We can't simply use `mm_idx=-1`,
-        # because it means the last mm input in the entire prompt,
-        # which is meant to be used during decode phase.
-        mm_idx = start_mm_idx
-        start = num_hashed_tokens
-        for i in range(start, len(token_ids) - sbs + 1, sbs):
-            extra_keys = None
-            if use_extra:
-                extra_keys, mm_idx = generate_block_hash_extra_keys(
-                    request, i, i + sbs, mm_idx
-                )
-            parent_hash = hash_block_tokens(
-                self.hash_fn,
-                parent_hash,
-                token_ids[i : i + sbs],
-                extra_keys,
+    def clear_request(self, request_id: str) -> None:
+        """Clear per-request big-block tracking.
+
+        Call this *before* freeing the request's blocks so that
+        ``free_blocks`` can correctly detect when the big block
+        becomes fully free.
+        """
+        big_id = self._req_to_big_block.pop(request_id, None)
+        self._req_to_next_offset.pop(request_id, None)
+        if big_id is not None:
+            self._big_block_to_req.pop(big_id, None)
+            self._try_enter_free_queue(big_id)
+
+    # -- overrides -----------------------------------------------------------
+
+    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        """Allocate *num_blocks* sub-blocks with big-block contiguity."""
+        if num_blocks > self.get_num_free_blocks():
+            raise BigBlockPoolExhaustedError(
+                f"Cannot get {num_blocks} free blocks from the pool"
             )
-            hashes.append(parent_hash)
-        return hashes, mm_idx
 
+        request_id = self._current_request_id
+        result: list[KVCacheBlock] = []
 
-class SubBlockIndex:
-    """Index mapping sub-block hashes to physical block IDs that contain that
-    sub-block as a prefix."""
+        for _ in range(num_blocks):
+            # Try to use the current big block for this request.
+            if request_id is not None and request_id in self._req_to_big_block:
+                big_id = self._req_to_big_block[request_id]
+                offset = self._req_to_next_offset[request_id]
+                if offset < self._R:
+                    block = self.blocks[big_id * self._R + offset]
+                    self._req_to_next_offset[request_id] = offset + 1
+                    assert block.ref_cnt == 0
+                    block.ref_cnt = 1
+                    self._big_block_refcount[big_id] += 1
+                    if self.metrics_collector:
+                        self.metrics_collector.on_block_allocated(block)
+                    result.append(block)
+                    continue
 
-    def __init__(self) -> None:
-        # sub_block_hash → set of block IDs with that prefix cached.
-        self._hash_to_blocks: dict[BlockHash, set[int]] = {}
-        # Reverse index: block_id → list of sub-block hashes (for removal).
-        self._block_hashes: dict[int, list[BlockHash]] = {}
+            # Need a new big block.  Start offset is ``_first_block_offset``
+            # for a request's first claim (null-prefix-aware allocation);
+            # zero for all subsequent claims (positions are R-aligned by
+            # then, so offset 0 preserves the invariant).
+            is_first_claim = (
+                request_id is not None and request_id not in self._req_to_big_block
+            )
+            start_offset = self._first_block_offset if is_first_claim else 0
 
-    def update(self, block_id: int, sub_block_hashes: list[BlockHash]) -> None:
-        """Index or extend a block's sub-block hashes (idempotent).
+            big_id = self._claim_big_block()
+            if request_id is not None:
+                # Remove old big block from reverse map before overwriting.
+                old_big = self._req_to_big_block.get(request_id)
+                if old_big is not None:
+                    self._big_block_to_req.pop(old_big, None)
+                self._req_to_big_block[request_id] = big_id
+                self._big_block_to_req[big_id] = request_id
+                self._req_to_next_offset[request_id] = start_offset + 1
 
-        If the block is not yet indexed, inserts all hashes.
-        If already indexed, appends any new hashes beyond what is recorded.
+            block = self.blocks[big_id * self._R + start_offset]
+            block.ref_cnt = 1
+            self._big_block_refcount[big_id] += 1
+            if self.metrics_collector:
+                self.metrics_collector.on_block_allocated(block)
+            result.append(block)
+
+        return result
+
+    def _claim_big_block(self) -> int:
+        """Pop the LRU big block, evict its cached sub-blocks, and remove
+        its sub-blocks from the upstream free queue."""
+        if not self._free_big_blocks:
+            raise BigBlockPoolExhaustedError("No free big blocks available")
+
+        big_id, _ = self._free_big_blocks.popitem(last=False)  # LRU
+        base = big_id * self._R
+
+        for offset in range(self._R):
+            block = self.blocks[base + offset]
+            if block.is_null:
+                continue
+            self._maybe_evict_cached_block(block)
+            # Remove from upstream free queue (all sub-blocks have ref_cnt=0
+            # and are in the queue because the big block was fully free).
+            self.free_block_queue.remove(block)
+
+        return big_id
+
+    def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
+        """Free sub-blocks and update big-block tracking.
+
+        Unlike the upstream ``BlockPool.free_blocks`` which adds freed blocks
+        back to the ``free_block_queue`` immediately, this override defers
+        re-adding until the *entire* big block becomes free (via
+        ``_try_enter_free_queue``).  Individual sub-blocks within a
+        partially-used big block are never in the upstream free queue — they
+        are managed through the per-request allocation state instead.
         """
-        existing = self._block_hashes.setdefault(block_id, [])
-        for i in range(len(existing), len(sub_block_hashes)):
-            h = sub_block_hashes[i]
-            existing.append(h)
-            self._hash_to_blocks.setdefault(h, set()).add(block_id)
+        blocks_list = list(ordered_blocks)
+        big_blocks_to_check: set[int] = set()
 
-    def pop(self, block_id: int) -> None:
-        """Remove a block from the index (called on eviction)."""
-        hashes = self._block_hashes.pop(block_id, None)
-        if hashes is None:
+        for block in blocks_list:
+            if block.is_null:
+                continue
+            block.ref_cnt -= 1
+            if block.ref_cnt == 0:
+                big_id = block.block_id // self._R
+                self._big_block_refcount[big_id] -= 1
+                big_blocks_to_check.add(big_id)
+
+        for big_id in big_blocks_to_check:
+            self._try_enter_free_queue(big_id)
+
+    def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
+        """Touch blocks increases their ref counts and updates big-block
+        tracking.  Called when cached blocks are reused by a new request."""
+        big_blocks_withdrawn: set[int] = set()
+
+        for block in blocks:
+            if block.ref_cnt == 0 and not block.is_null:
+                big_id = block.block_id // self._R
+
+                # If the big block was in our free queue, withdraw it:
+                # remove from big-block queue and remove ALL sibling
+                # sub-blocks from the upstream free queue.
+                if (
+                    big_id in self._free_big_blocks
+                    and big_id not in big_blocks_withdrawn
+                ):
+                    del self._free_big_blocks[big_id]
+                    base = big_id * self._R
+                    for offset in range(self._R):
+                        b = self.blocks[base + offset]
+                        if not b.is_null and _is_in_free_queue(b):
+                            self.free_block_queue.remove(b)
+                    big_blocks_withdrawn.add(big_id)
+
+                self._big_block_refcount[big_id] += 1
+
+            block.ref_cnt += 1
+            if self.metrics_collector:
+                self.metrics_collector.on_block_accessed(block)
+
+    def evict_blocks(self, block_ids: set[int]) -> None:
+        """Evict cached hashes at big-block granularity.
+
+        External users such as KV connectors operate on block IDs. When any
+        sub-block in a big block is externally evicted, all siblings must leave
+        the prefix cache together so the big block is never partially reusable
+        after an external invalidation.
+        """
+        big_ids: set[int] = set()
+        for block_id in block_ids:
+            assert block_id < len(self.blocks), (
+                f"Invalid block_id {block_id} >= {len(self.blocks)}. "
+                f"This indicates a bug in the KV connector - workers should "
+                f"only report block IDs that were allocated by the scheduler."
+            )
+            big_ids.add(block_id // self._R)
+
+        for big_id in big_ids:
+            base = big_id * self._R
+            for offset in range(self._R):
+                block = self.blocks[base + offset]
+                if not block.is_null:
+                    self._maybe_evict_cached_block(block)
+
+    def get_num_free_blocks(self) -> int:
+        """Return the number of sub-blocks available for allocation.
+
+        By default it reports the number of sub-blocks in fully free big blocks,
+        reflecting internal fragmentation.
+        During allocation for a request, it also counts the remaining slots in
+        the current big block since they are effectively free for that request.
+        """
+        num_blocks = len(self._free_big_blocks) * self._R
+        request_id = self._current_request_id
+        if request_id is not None:
+            if request_id in self._req_to_big_block:
+                # Add remaining slots in the current request's partial big block.
+                offset = self._req_to_next_offset[request_id]
+                num_blocks += self._R - offset
+            else:
+                # Not yet claimed.  The first claim will start at
+                # ``_first_block_offset``, so those leading slots are dead.
+                num_blocks -= self._first_block_offset
+        return max(num_blocks, 0)
+
+    def reset_prefix_cache(self) -> bool:
+        """Reset prefix cache with big-block awareness."""
+        if self._req_to_big_block:
+            logger.warning(
+                "Failed to reset prefix cache: %d requests still active",
+                len(self._req_to_big_block),
+            )
+            return False
+
+        expected_free = self._num_big_blocks - 1  # minus big block 0
+        if len(self._free_big_blocks) != expected_free:
+            num_used = expected_free - len(self._free_big_blocks)
+            logger.warning(
+                "Failed to reset prefix cache: %d big blocks still in use",
+                num_used,
+            )
+            return False
+
+        self.cached_block_hash_to_block = BlockHashToBlockMap()
+        for block in self.blocks:
+            block.reset_hash()
+
+        if self.metrics_collector:
+            self.metrics_collector.reset()
+
+        if self.enable_kv_cache_events:
+            from vllm.distributed.kv_events import AllBlocksCleared
+
+            self.kv_event_queue.append(AllBlocksCleared())
+
+        logger.info("Successfully reset prefix cache")
+        return True
+
+    # -- internal helpers ----------------------------------------------------
+
+    def _try_enter_free_queue(self, big_id: int) -> None:
+        """Add big block to the free queue if fully free and unclaimed.
+
+        Maintains the free queue invariant: adding the big block to
+        ``_free_big_blocks`` requires adding all its sub-blocks to
+        ``free_block_queue``.
+        """
+        if big_id == 0 or big_id in self._free_big_blocks:
             return
-        for h in hashes:
-            s = self._hash_to_blocks.get(h)
-            if s is not None:
-                s.discard(block_id)
-                if not s:
-                    del self._hash_to_blocks[h]
+        if self._big_block_refcount[big_id] > 0:
+            return
+        # Check not claimed by any active request (O(1) via reverse map).
+        if big_id in self._big_block_to_req:
+            return
 
-    def contains(self, block_id: int) -> bool:
-        """Return True if the block is indexed."""
-        return block_id in self._block_hashes
+        # All sub-blocks are free.  Add them back to the upstream free
+        # queue and add the big block to our LRU queue.
+        base = big_id * self._R
+        blocks_to_add = []
+        for offset in range(self._R):
+            block = self.blocks[base + offset]
+            if not block.is_null and not _is_in_free_queue(block):
+                blocks_to_add.append(block)
+        if blocks_to_add:
+            self.free_block_queue.append_n(blocks_to_add)
 
-    def longest_match(
-        self, sub_block_hashes: Sequence[BlockHash]
-    ) -> tuple[int | None, int]:
-        """Find a block with the longest prefix match.
-
-        Returns:
-            ``(block_id, num_matched)`` where ``block_id`` is any block
-            matching that prefix, or ``(None, 0)`` if no match.
-        """
-        best_block_id: int | None = None
-        best_depth = 0
-        for depth, h in enumerate(sub_block_hashes, start=1):
-            blocks = self._hash_to_blocks.get(h)
-            if not blocks:
-                break
-            # Pick an arbitrary block_id from the set.
-            best_block_id = next(iter(blocks))
-            best_depth = depth
-        return best_block_id, best_depth
+        self._free_big_blocks[big_id] = None  # MRU end
 
 
 # ---------------------------------------------------------------------------
@@ -205,258 +557,497 @@ class SubBlockIndex:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class KVCacheCopyOp:
+    """Describes a sub-block KV cache copy from a cached block to a new block.
+
+    While pending, a ref count is held on the source block to prevent eviction.
+    """
+
+    group_id: int
+    src_block_id: int
+    dst_block_id: int
+
+
 @dataclass(slots=True)
-class _SubHashState:
-    """Per-request cached sub-block hashes and multimodal index."""
+class _PerGroupPartialMatch:
+    """Per-group partial big-block match info."""
 
-    hashes: list[BlockHash]
-    mm_idx: int = 0
+    # Source sub-blocks from the cache (to copy from).
+    src_blocks: list[KVCacheBlock]
+    # Index in the request's block list where the destination big block starts.
+    dst_block_start_index: int
 
 
 @dataclass(slots=True)
-class SubBlockMatch:
-    """Result of a sub-block partial match lookup.
+class PartialBigBlockMatch:
+    """Result of a partial big-block match detection.
 
-    Returned by ``RBLNKVCacheManager.get_computed_blocks_sub_block``.
-    The caller must either pass it to ``apply_sub_block_match`` (to create
-    copy ops) or ``release_sub_block_match`` (to discard it and free the
-    source-block references).
+    Caller must pass to ``apply_partial_match`` (to create copy ops)
+    or ``release_partial_match`` (to free source-block refs).
     """
 
     request: Request
     num_tokens: int
-    group_matches: tuple[_GroupPartialMatch, ...]
+    num_sub_blocks: int
+    group_matches: tuple[_PerGroupPartialMatch, ...]
 
 
 @dataclass(slots=True)
-class _GroupPartialMatch:
-    """Per-group partial match info."""
+class _PendingPartialInfo:
+    """Trailing sub-blocks from ``get_computed_blocks`` that may form a
+    partial big-block match.  Stored internally until consumed by
+    ``get_partial_big_block_match``."""
 
-    src_block: KVCacheBlock
-    # Index of the block (in the request's block list) that will receive
-    # the copied sub-blocks.
-    dst_req_block_index: int
-
-
-@dataclass(slots=True)
-class _GroupInfo:
-    """Per-group configuration for sub-block caching."""
-
-    block_size: int
-    sub_blocks_per_block: int
-    sub_block_index: SubBlockIndex
+    # Per-group lists of trailing sub-blocks (cache-hit blocks).
+    trailing_blocks_per_group: tuple[list[KVCacheBlock], ...]
+    # Number of sub-blocks in complete R-aligned groups preceding the
+    # trailing blocks.
+    num_valid_sub_blocks: int
 
 
 class RBLNKVCacheManager(KVCacheManager):
     """KVCacheManager with sub-block prefix caching for RBLN.
 
-    It first applies the upstream full-block prefix matching, then extends
-    matches at sub-block granularity, which are reused via copy operations
-    scheduled to the model runner.
+    Upstream KVCacheManager operates at sub-block granularity (block_size =
+    sub_block_size).  A ``BigBlockPool`` ensures contiguous allocation at
+    big-block granularity.  Prefix cache hits are validated for big-block
+    consistency, and partial matches generate copy operations.
     """
-
-    @staticmethod
-    def can_use_sub_block_caching(
-        kv_cache_config: KVCacheConfig,
-        sub_block_size: int,
-    ) -> bool:
-        """Return True if sub-block caching is applicable to this config.
-
-        Sub-block caching requires:
-        1. Every group's spec type must store per-token KV data (allow-listed
-           in ``_SUB_BLOCK_ELIGIBLE_SPECS``).
-        2. Every group must have block_size > sub_block_size and
-           block_size % sub_block_size == 0.
-        """
-        if sub_block_size <= 0:
-            return False
-        for group in kv_cache_config.kv_cache_groups:
-            spec = group.kv_cache_spec
-            if not isinstance(spec, _SUB_BLOCK_ELIGIBLE_SPECS):
-                return False
-            bs = spec.block_size
-            if bs <= sub_block_size or bs % sub_block_size != 0:
-                return False
-        return True
 
     def __init__(
         self,
         kv_cache_config: KVCacheConfig,
         max_model_len: int,
-        hash_block_size: int,
-        sub_block_size: int,
-        hash_fn: Callable,
+        layout: SubBlockCacheLayout,
         **kwargs,
     ) -> None:
-        assert self.can_use_sub_block_caching(kv_cache_config, sub_block_size)
+        self.big_block_size = layout.big_block_size
+        self.sub_block_size = layout.sub_block_size
+        self._R = layout.ratio
 
+        # Upstream init creates a standard BlockPool.
         super().__init__(
             kv_cache_config=kv_cache_config,
             max_model_len=max_model_len,
-            hash_block_size=hash_block_size,
+            hash_block_size=layout.sub_block_size,
             enable_caching=True,
             **kwargs,
         )
 
-        self.sub_block_size = sub_block_size
+        # Replace the standard BlockPool with our BigBlockPool.
+        self._install_big_block_pool()
 
-        # Build per-group info.
-        self._group_infos: list[_GroupInfo] = []
-        for group in kv_cache_config.kv_cache_groups:
-            bs = group.kv_cache_spec.block_size
-            self._group_infos.append(
-                _GroupInfo(
-                    block_size=bs,
-                    sub_blocks_per_block=bs // sub_block_size,
-                    sub_block_index=SubBlockIndex(),
-                )
-            )
-
-        self.sub_block_hasher = SubBlockHasher(hash_fn, sub_block_size)
-
-        # Per-request sub-block hash cache (group-independent).
-        self._req_sub_hashes: dict[str, _SubHashState] = {}
-
-        # Copy operations accumulated during a scheduling step; the scheduler
-        # drains this list when building SchedulerOutput. While pending, each
-        # copy op holds a ref count of its source block to prevent eviction.
+        # Copy ops accumulated during a scheduling step.
         self.pending_copy_ops: list[KVCacheCopyOp] = []
 
-        # Requests for which sub-block indexing is pending.
-        # Each entry stores the per-group full-block count snapshot
-        # taken before allocate_slots, used to narrow the scan range.
-        self._pending_indexing: dict[str, tuple[Request, tuple[int, ...]]] = {}
+        # Per-request partial-match info stored as a side effect of
+        # ``get_computed_blocks`` for use by ``get_partial_big_block_match``.
+        self._pending_partial_info: dict[str, _PendingPartialInfo] = {}
 
-        self._install_eviction_hook()
+        # Track requests that already had stats recorded in
+        # ``get_computed_blocks``.  When a waiting request fails allocation
+        # and retries in a subsequent step, suppress duplicate stats recording.
+        # TODO: This is a workaround for the upstream problem of double
+        # counting prefix cache stats on alloc failure/retry, which happens
+        # because stat recording is done in get_computed_blocks() instead of
+        # schedule().
+        self._stats_recorded_requests: set[str] = set()
 
-    def get_computed_blocks_sub_block(
+    def _install_big_block_pool(self) -> None:
+        """Replace the upstream BlockPool with a BigBlockPool.
+
+        The upstream ``super().__init__()`` creates a standard ``BlockPool``
+        which is discarded here.  This is unavoidable since the upstream
+        ``KVCacheManager`` does not expose a factory method for the pool.
+        """
+        old_pool: BlockPool = self.block_pool  # type: ignore[has-type]
+        num_sub_blocks = old_pool.num_gpu_blocks
+        R = self._R
+        # Round down to a multiple of R.
+        num_big_blocks = num_sub_blocks // R
+        if num_big_blocks < 2:
+            raise ValueError(
+                f"Not enough blocks ({num_sub_blocks}) for big_block_size "
+                f"ratio R={R}.  Need at least 2 big blocks (2*R={2 * R} sub-blocks)."
+            )
+
+        big_pool = BigBlockPool(
+            num_big_blocks=num_big_blocks,
+            sub_blocks_per_big_block=R,
+            enable_caching=old_pool.enable_caching,
+            hash_block_size=old_pool.hash_block_size,
+            enable_kv_cache_events=old_pool.enable_kv_cache_events,
+            metrics_collector=old_pool.metrics_collector,
+        )
+
+        # Replace references in all components.
+        self.block_pool: BigBlockPool = big_pool
+        self.coordinator.block_pool = big_pool
+        for mgr in self.coordinator.single_type_managers:
+            mgr.block_pool = big_pool
+            mgr._null_block = big_pool.null_block
+
+    # -- computed blocks (cache hit) -----------------------------------------
+
+    def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int]:
+        """Override: validate big-block consistency of cache hits.
+
+        Returns only full-big-block cache hits.  Any trailing partial
+        match (< R sub-blocks) is stored internally in
+        ``_pending_partial_info`` for retrieval by a subsequent
+        ``get_partial_big_block_match`` call (which consumes and clears
+        the stored info).
+        """
+        # When a waiting request fails allocation and retries in the next
+        # scheduling step, get_computed_blocks is called again (because
+        # num_computed_tokens is still 0).  Suppress duplicate stats
+        # recording in that case.
+        is_retry = request.request_id in self._stats_recorded_requests
+        if is_retry:
+            saved: bool = self.log_stats  # type: ignore[has-type]
+            self.log_stats = False
+        try:
+            blocks, num_tokens = super().get_computed_blocks(request)
+        finally:
+            if is_retry:
+                self.log_stats = saved
+        if not is_retry:
+            self._stats_recorded_requests.add(request.request_id)
+
+        if num_tokens == 0:
+            self._pending_partial_info.pop(request.request_id, None)
+            return blocks, 0
+
+        num_valid, num_trailing = self._resolve_big_block_consistency(blocks)
+        valid_tokens = num_valid * self.sub_block_size
+
+        # Store trailing sub-blocks for partial match detection.
+        if num_trailing > 0:
+            self._pending_partial_info[request.request_id] = _PendingPartialInfo(
+                trailing_blocks_per_group=tuple(
+                    list(bl[num_valid : num_valid + num_trailing])
+                    for bl in blocks.blocks
+                ),
+                num_valid_sub_blocks=num_valid,
+            )
+        else:
+            self._pending_partial_info.pop(request.request_id, None)
+
+        if valid_tokens < num_tokens:
+            truncated = self.create_kv_cache_blocks(
+                tuple(list(bl[:num_valid]) for bl in blocks.blocks)
+            )
+            return truncated, valid_tokens
+
+        return blocks, num_tokens
+
+    def _resolve_big_block_consistency(
+        self, computed_blocks: KVCacheBlocks
+    ) -> tuple[int, int]:
+        """Resolve R-aligned groups of cache hits for big-block consistency.
+
+        When consecutive sub-blocks come from different big blocks (e.g.,
+        from different requests' cached copies of the same prefix), this
+        method normalizes each group by anchoring on its **last** sub-block.
+        The last sub-block is the most selective — cached by the request with
+        the longest prefix — so its big block must also contain all preceding
+        sub-blocks with matching hashes.
+
+        **Mutates** ``computed_blocks.blocks`` in place: sub-blocks that are
+        inconsistent with the anchor's big block are replaced by the
+        anchor's sibling at the correct offset (same content hash).
+
+        Returns ``(num_valid, num_trailing)`` where:
+
+        * ``num_valid`` — number of sub-blocks in complete, resolved
+          R-aligned groups (always a multiple of R).
+          TODO: rename. num_complete_hits
+        * ``num_trailing`` — number of sub-blocks in one trailing
+          group (0 < num_trailing < R), or 0 if none.
+        * ``num_valid + num_trailing <= total matched sub-blocks``.
+          Sub-blocks beyond this range in the lists are stale.
+          TODO: "stale"
+
+        TODO: redundant?
+        After return, for every group ``[i*R .. (i+1)*R-1]`` within
+        ``[0 .. num_valid-1]``, the sub-blocks in each block list form
+        a contiguous slice of one big block (the big-block contiguity
+        invariant).  The trailing group ``[num_valid .. num_valid +
+        num_trailing - 1]`` likewise sits at offsets ``0 .. num_trailing-1``
+        of a single big block.
+        """
+        R = self._R
+        all_block_lists = computed_blocks.blocks
+        if not all_block_lists:
+            return 0, 0
+        num_matched = min(len(bl) for bl in all_block_lists)
+
+        num_valid = 0
+        num_trailing = 0
+        for group_start in range(0, num_matched, R):
+            group_end = min(group_start + R, num_matched)
+            group_size = group_end - group_start
+            is_trailing = group_size < R
+
+            # Sliding-window / chunked-local cache hits come as ``[null*K, hit*N]``.
+            # The null prefix covers positions outside the attention window and
+            # the attention kernel never reads from those positions.
+            # Therefore, null sub-blocks are "don't care" for big-block contiguity
+            # within an R-group whose hits all come from the cache: we skip them
+            # when validating.
+            resolved = True
+            group_has_hit = False
+            for block_list in all_block_lists:
+                # Find the last non-null within the group; anchor on it.
+                last_j = -1
+                for j in range(group_size - 1, -1, -1):
+                    if not block_list[group_start + j].is_null:
+                        last_j = j
+                        break
+                if last_j >= 0:
+                    group_has_hit = True
+                if last_j == -1:
+                    # All-null for this block_list: nothing to validate.
+                    continue
+
+                last = block_list[group_start + last_j]
+                if last.block_id % R != last_j:
+                    logger.warning(
+                        "Unexpected _resolve_big_block_consistency failure: "
+                        "anchor block at group_start=%d, position=%d has "
+                        "offset %d (expected %d). block_id=%d, R=%d. "
+                        "Truncating cache hit to %d sub-blocks.",
+                        group_start,
+                        last_j,
+                        last.block_id % R,
+                        last_j,
+                        last.block_id,
+                        R,
+                        num_valid,
+                    )
+                    resolved = False
+                    break
+
+                target_big = last.block_id // R
+                for j in range(last_j):
+                    current = block_list[group_start + j]
+                    if current.is_null:
+                        continue
+                    expected_id = target_big * R + j
+                    if current.block_id == expected_id:
+                        continue
+                    replacement = self.block_pool.blocks[expected_id]
+                    if (
+                        replacement.block_hash is not None
+                        and replacement.block_hash == current.block_hash
+                    ):
+                        block_list[group_start + j] = replacement  # type: ignore[index]
+                    else:
+                        logger.warning(
+                            "Unexpected _resolve_big_block_consistency "
+                            "failure: sibling at big_block=%d offset=%d "
+                            "not cached with expected hash %s (got %s). "
+                            "group_start=%d, R=%d. Truncating cache hit "
+                            "to %d sub-blocks.",
+                            target_big,
+                            j,
+                            current.block_hash,
+                            replacement.block_hash,
+                            group_start,
+                            R,
+                            num_valid,
+                        )
+                        resolved = False
+                        break
+                if not resolved:
+                    break
+
+            if not resolved:
+                break
+            if is_trailing:
+                # All-null trailing is not a real match -- no copy ops would
+                # be generated and the null positions are already represented
+                # in upstream's ``num_skipped_blocks``.  Mixed trailing
+                # (null prefix + hits in the same R-group) is accepted:
+                # ``RBLNKVCacheManager.allocate_slots`` arranges for the
+                # fresh big block to start at the correct offset so the
+                # invariant is preserved.
+                if group_has_hit:
+                    num_trailing = group_size
+                break
+            num_valid = group_end
+
+        return num_valid, num_trailing
+
+    # -- partial big-block match ---------------------------------------------
+
+    def get_partial_big_block_match(
         self,
         request: Request,
         num_computed_tokens: int,
-    ) -> SubBlockMatch | None:
-        """Discover a sub-block partial match after full-block matching.
+    ) -> PartialBigBlockMatch | None:
+        """Detect a partial big-block match from a preceding ``get_computed_blocks``.
 
-        Looks for sub-block prefix matches in the block immediately after the
-        full-block boundary.  Returns a ``SubBlockMatch`` handle if found, or
-        ``None``.
+        Consumes the trailing sub-block info stored by
+        ``get_computed_blocks`` in ``_pending_partial_info``.  Must be
+        called at most once per ``get_computed_blocks`` call; a second
+        call for the same request returns ``None``.
 
-        The caller must pass the result to ``apply_sub_block_match`` (to
-        create copy ops) or ``release_sub_block_match`` (to free the
-        source-block references it holds).
+        Returns a ``PartialBigBlockMatch`` handle (caller must pass to
+        ``apply_partial_match`` or ``release_partial_match``), or ``None``.
         """
-        if request.skip_reading_prefix_cache:
+        info = self._pending_partial_info.pop(request.request_id, None)
+        if info is None:
             return None
 
-        sub_hashes = self._get_or_compute_sub_hashes(request)
+        num_trailing = min(len(bl) for bl in info.trailing_blocks_per_group)
+        if num_trailing == 0:
+            return None
 
-        min_matched: int | None = None
-        group_matches: list[_GroupPartialMatch] = []
+        # Cap to preserve "must recompute last token" invariant.
+        max_extra_tokens = (request.num_tokens - 1) - num_computed_tokens
+        max_extra_sub_blocks = max_extra_tokens // self.sub_block_size
+        num_trailing = min(num_trailing, max_extra_sub_blocks)
+        if num_trailing <= 0:
+            return None
 
-        for gi in self._group_infos:
-            num_full_blocks = num_computed_tokens // gi.block_size
-            sbpb = gi.sub_blocks_per_block
-            next_sub_start = num_full_blocks * sbpb
+        extra_tokens = num_trailing * self.sub_block_size
 
-            # We need at least one sub-block hash beyond the full-block matches
-            # AND fewer than a full block (otherwise upstream would have matched).
-            query = sub_hashes[next_sub_start : next_sub_start + sbpb - 1]
-            if not query:
-                min_matched = 0
-                break
-
-            src_block_id, num_matched = gi.sub_block_index.longest_match(query)
-            if src_block_id is None:
-                min_matched = 0
-                break
-
-            if min_matched is None or num_matched < min_matched:
-                min_matched = num_matched
-
+        group_matches: list[_PerGroupPartialMatch] = []
+        all_src_blocks: list[KVCacheBlock] = []
+        for bl in info.trailing_blocks_per_group:
+            src_blocks = list(bl[:num_trailing])
+            all_src_blocks.extend(src_blocks)
             group_matches.append(
-                _GroupPartialMatch(
-                    src_block=self.block_pool.blocks[src_block_id],
-                    dst_req_block_index=num_full_blocks,
+                _PerGroupPartialMatch(
+                    src_blocks=src_blocks,
+                    dst_block_start_index=info.num_valid_sub_blocks,
                 )
             )
 
-        if not min_matched:
-            return None
-
-        # We have a partial match!
-        num_matched = min_matched
-        extra_tokens = num_matched * self.sub_block_size
-
-        # NOTE: Upstream guarantees num_computed_tokens <= num_tokens - 1,
-        # because at least the last token must be recomputed for logits.
-        # We enforce the same condition here.
-        max_allowed_extra_tokens = (request.num_tokens - 1) - num_computed_tokens
-        max_allowed_sub_blocks = max_allowed_extra_tokens // self.sub_block_size
-        num_matched = min(num_matched, max_allowed_sub_blocks)
-        if num_matched == 0:
-            return None
-        extra_tokens = num_matched * self.sub_block_size
-
-        # Touch source blocks to prevent eviction during allocate_slots.
-        # The SubBlockMatch owns these references until apply or release.
-        self.block_pool.touch([gm.src_block for gm in group_matches])
-        match = SubBlockMatch(
-            request=request,
-            num_tokens=extra_tokens,
-            group_matches=tuple(group_matches),
-        )
+        # Touch only non-null source blocks to prevent eviction during
+        # allocation.  Nulls in the trailing group come from sliding-window /
+        # chunked-local prefixes and have no KV data to protect;
+        # ``free_blocks`` already skips them, so filtering here keeps ref
+        # counting symmetric.
+        self.block_pool.touch([b for b in all_src_blocks if not b.is_null])
 
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                "Sub-block partial match for request %s: %d sub-blocks (%d tokens); %s",
+                "Partial big-block match for request %s: %d sub-blocks (%d tokens)",
                 request.request_id,
-                num_matched,
+                num_trailing,
                 extra_tokens,
-                ", ".join(
-                    f"group {i} from block {gm.src_block.block_id}"
-                    for i, gm in enumerate(group_matches)
-                ),
             )
 
-        return match
+        return PartialBigBlockMatch(
+            request=request,
+            num_tokens=extra_tokens,
+            num_sub_blocks=num_trailing,
+            group_matches=tuple(group_matches),
+        )
 
-    def apply_sub_block_match(self, match: SubBlockMatch) -> None:
-        """Create copy ops from a sub-block match.
+    def apply_partial_match(self, match: PartialBigBlockMatch) -> None:
+        """Create copy ops from a partial big-block match.
 
-        Call this after ``allocate_slots`` succeeds. The source-block refs
-        owned by *match* are transferred to the pending copy ops (released
-        by ``release_copy_ops``).
+        Call after ``allocate_slots`` succeeds.  Source-block refs are
+        transferred to the pending copy ops.
         """
         request = match.request
         blocks = self.coordinator.get_blocks(request.request_id)
 
-        for i, gm in enumerate(match.group_matches):
-            block_list = blocks[i]
-            # By this point, the destination block must have been allocated.
-            dst_block = block_list[gm.dst_req_block_index]
-            self.pending_copy_ops.append(
-                KVCacheCopyOp(
-                    group_id=i,
-                    src_block_id=gm.src_block.block_id,
-                    dst_block_id=dst_block.block_id,
-                    num_tokens=match.num_tokens,
+        for group_idx, gm in enumerate(match.group_matches):
+            block_list = blocks[group_idx]
+            if gm.dst_block_start_index + len(gm.src_blocks) > len(block_list):
+                raise IndexError(
+                    f"apply_partial_match: dst out of range for "
+                    f"request {request.request_id}, group {group_idx}. "
+                    f"dst_block_start_index={gm.dst_block_start_index}, "
+                    f"num_src_blocks={len(gm.src_blocks)}, "
+                    f"block_list_len={len(block_list)}, "
+                    f"request.num_tokens={request.num_tokens}, "
+                    f"request.num_computed_tokens={request.num_computed_tokens}, "
+                    f"R={self._R}, sub_block_size={self.sub_block_size}"
                 )
-            )
+            for i, src_block in enumerate(gm.src_blocks):
+                if src_block.is_null:
+                    # Null sources come from the null prefix of a mixed
+                    # trailing R-group (sliding window / chunked local);
+                    # the corresponding destination is also null.  Nothing
+                    # to copy.
+                    continue
+                dst_idx = gm.dst_block_start_index + i
+                dst_block = block_list[dst_idx]
+                self.pending_copy_ops.append(
+                    KVCacheCopyOp(
+                        group_id=group_idx,
+                        src_block_id=src_block.block_id,
+                        dst_block_id=dst_block.block_id,
+                    )
+                )
 
-        if self.log_stats:
-            assert self.prefix_cache_stats is not None
-            self.prefix_cache_stats.record(
-                num_tokens=0,  # already counted in get_computed_blocks
-                num_hits=match.num_tokens,
-                preempted=request.num_preemptions > 0,
-            )
+    def release_partial_match(self, match: PartialBigBlockMatch) -> None:
+        """Release source-block refs held by a partial match handle."""
+        all_src = []
+        for gm in match.group_matches:
+            all_src.extend(gm.src_blocks)
+        self.block_pool.free_blocks(all_src)
 
-    def release_sub_block_match(self, match: SubBlockMatch) -> None:
-        """Release source-block references held by a sub-block match.
+    # -- allocation ----------------------------------------------------------
 
-        Call this when discarding a match (e.g. connector provides better
-        coverage, or allocation failed).
+    def _compute_first_block_offset(
+        self,
+        request: Request,
+        num_new_computed_tokens: int,
+        new_computed_blocks: KVCacheBlocks | None,
+        num_external_computed_tokens: int,
+    ) -> int:
+        """Compute the offset within the first fresh big block for this request.
+
+        Maintains the position-offset invariant (see ``BigBlockPool``
+        docstring) when a sliding-window / chunked-local null prefix
+        shifts the position-to-offset correspondence.  The offset equals
+        ``position % R`` where ``position`` is ``len(req_blocks)`` right
+        before ``allocate_new_blocks`` runs:
+
+        - Upstream ``allocate_new_computed_blocks`` appends
+          ``num_skipped_blocks`` nulls followed by the local hits (which
+          are R-aligned), so ``position = max(num_skipped_blocks,
+          num_local_hit_blocks)`` when it runs.
+        - It is skipped when there are no local hits and no external
+          tokens, leaving ``req_blocks`` empty (``position = 0``).
+
+        Returns 0 for multi-group managers -- spec-aware offset arithmetic
+        for hybrid groups is out of scope (sub-block caching is gated to
+        single-group configs in production by
+        ``get_sub_block_cache_single_spec``).
         """
-        self.block_pool.free_blocks([gm.src_block for gm in match.group_matches])
+        single_type_managers = self.coordinator.single_type_managers
+        if len(single_type_managers) != 1:
+            return 0
+
+        num_local_hit_blocks = (
+            len(new_computed_blocks.blocks[0])
+            if new_computed_blocks is not None and new_computed_blocks.blocks
+            else 0
+        )
+        # Upstream skips ``allocate_new_computed_blocks`` when there are no
+        # local hits and no external tokens.  In that case, ``req_blocks``
+        # is empty at first-fresh-allocation time: position 0 → offset 0.
+        if num_local_hit_blocks == 0 and num_external_computed_tokens == 0:
+            return 0
+
+        mgr = single_type_managers[0]
+        total_computed = (
+            request.num_computed_tokens
+            + num_new_computed_tokens
+            + num_external_computed_tokens
+        )
+        num_skipped_blocks = (
+            mgr.get_num_skipped_tokens(total_computed) // self.sub_block_size
+        )
+        return max(num_skipped_blocks, num_local_hit_blocks) % self._R
 
     def allocate_slots(
         self,
@@ -469,45 +1060,75 @@ class RBLNKVCacheManager(KVCacheManager):
         delay_cache_blocks: bool = False,
         num_encoder_tokens: int = 0,
     ) -> KVCacheBlocks | None:
-        result = super().allocate_slots(
+        """Override: set request context and cache only computed blocks.
+
+        Always passes ``delay_cache_blocks=True`` to the upstream ``allocate_slots``
+        to prevent it from caching newly allocated blocks whose KV data
+        has not been written yet. When called with ``delay_cache_blocks=False``,
+        overrides caches only blocks within the already-computed token range
+        (prefix cache hits and externally loaded tokens).
+
+        Blocks beyond ``num_computed`` are never cached here because their KV
+        data doesn't exist yet.  If another request in the same scheduling step
+        found such a block via ``get_computed_blocks``, it could produce a
+        partial big-block match whose copy source has no KV data ("phantom
+        cache hit"). Copying such a block corrupts the KV cache.
+
+        Newly allocated blocks get cached later via an explicit
+        ``cache_blocks`` call (e.g. the scheduler's finalization loop).
+        """
+        first_block_offset = self._compute_first_block_offset(
             request,
-            num_new_tokens,
             num_new_computed_tokens,
             new_computed_blocks,
-            num_lookahead_tokens,
             num_external_computed_tokens,
-            delay_cache_blocks,
-            num_encoder_tokens,
         )
+        with self.block_pool.request_context(request.request_id, first_block_offset):
+            try:
+                result = super().allocate_slots(
+                    request,
+                    num_new_tokens,
+                    num_new_computed_tokens,
+                    new_computed_blocks,
+                    num_lookahead_tokens,
+                    num_external_computed_tokens,
+                    delay_cache_blocks=True,
+                    num_encoder_tokens=num_encoder_tokens,
+                )
+            except BigBlockPoolExhaustedError:
+                logger.debug(
+                    "Big-block-aware allocation exhausted for request %s",
+                    request.request_id,
+                )
+                return None
 
         if result is not None and not delay_cache_blocks:
-            # When delay_cache_blocks=True, the caller is responsible for
-            # calling schedule_sub_block_indexing() after cache_blocks().
-            self.schedule_sub_block_indexing(request)
+            # Cache only blocks whose KV data already exists.
+            num_computed = min(
+                request.num_computed_tokens
+                + num_new_computed_tokens
+                + num_external_computed_tokens,
+                self.max_model_len,
+            )
+            self.coordinator.cache_blocks(request, num_computed)
 
         return result
 
-    def schedule_sub_block_indexing(self, request: Request) -> None:
-        """Record that *request* needs sub-block indexing in the next
-        ``do_pending_indexing`` call.
+    # -- free ----------------------------------------------------------------
 
-        When ``allocate_slots`` is called with ``delay_cache_blocks=False``,
-        this is called automatically.  Otherwise the caller must call it
-        """
-        num_full_blocks_before = tuple(
-            request.num_computed_tokens // gi.block_size for gi in self._group_infos
-        )
-        self._pending_indexing[request.request_id] = (
-            request,
-            num_full_blocks_before,
-        )
+    def free(self, request: Request) -> None:
+        """Override: clear big-block tracking before freeing blocks."""
+        self._pending_partial_info.pop(request.request_id, None)
+        self._stats_recorded_requests.discard(request.request_id)
+        self.block_pool.clear_request(request.request_id)
+        super().free(request)
+
+    # -- copy op management --------------------------------------------------
 
     def drain_pending_copy_ops(self) -> list[KVCacheCopyOp]:
         """Return and clear all pending copy operations.
 
-        Source-block refs are **retained** so the data remains valid until
-        the model runner finishes the copies.  The caller must call
-        :meth:`release_copy_ops` afterwards to free the refs.
+        Source-block refs are retained until ``release_copy_ops``.
         """
         ops = self.pending_copy_ops
         self.pending_copy_ops = []
@@ -520,175 +1141,13 @@ class RBLNKVCacheManager(KVCacheManager):
                 [self.block_pool.blocks[op.src_block_id] for op in ops]
             )
 
-    def do_pending_indexing(self) -> None:
-        """Index sub-blocks for requests whose indexing was deferred.
-
-        Must be called **after** ``super().update_from_output()`` so that
-        ``num_computed_tokens`` is up-to-date and ``free()`` has already
-        consumed its own pending entries.
-        """
-        for request, num_full_blocks_before in self._pending_indexing.values():
-            self._index_newly_cached_blocks(request, num_full_blocks_before)
-            self._index_partial_block(request, False)
-        self._pending_indexing.clear()
-
-    def free(self, request: Request) -> None:
-        """Index any not-yet-indexed sub-blocks, free blocks, and clean up
-        sub-block state for the request."""
-        # Consume this request's pending indexing entry and index all blocks
-        # (full + partial) before releasing them.
-        pending = self._pending_indexing.pop(request.request_id, None)
-        if pending is not None:
-            _, num_full_blocks_before = pending
-            self._index_newly_cached_blocks(request, num_full_blocks_before)
-        self._index_partial_block(request, True)
-
-        # Clean up request states
-        del self._req_sub_hashes[request.request_id]
-        super().free(request)
+    # -- prefix cache reset --------------------------------------------------
 
     def reset_prefix_cache(self) -> bool:
-        """Reset prefix cache including all per-group sub-block indices."""
-        result = super().reset_prefix_cache()
+        """Reset prefix cache including big-block state."""
+        result = self.block_pool.reset_prefix_cache()
         if result:
-            for gi in self._group_infos:
-                gi.sub_block_index = SubBlockIndex()
-            self._pending_indexing.clear()
+            self._pending_partial_info.clear()
+            self.pending_copy_ops.clear()
+            self._stats_recorded_requests.clear()
         return result
-
-    # -- sub-block hash helpers ---------------------------------------------
-
-    def _get_or_compute_sub_hashes(self, request: Request) -> list[BlockHash]:
-        """Return the sub-block hashes for the request, computing new ones if
-        the request has grown since the last call.  Group-independent."""
-        state = self._req_sub_hashes.get(request.request_id)
-        if state is None:
-            state = _SubHashState(hashes=[])
-            self._req_sub_hashes[request.request_id] = state
-
-        num_hashed_tokens = len(state.hashes) * self.sub_block_size
-        parent_hash = state.hashes[-1] if state.hashes else None
-
-        new_hashes, new_mm_idx = self.sub_block_hasher.hash_tokens(
-            request.all_token_ids,
-            parent_hash=parent_hash,
-            num_hashed_tokens=num_hashed_tokens,
-            request=request,
-            start_mm_idx=state.mm_idx,
-        )
-        if new_hashes:
-            state.hashes.extend(new_hashes)
-            state.mm_idx = new_mm_idx
-        return state.hashes
-
-    # -- sub-block index maintenance ----------------------------------------
-
-    def _index_newly_cached_blocks(
-        self, request: Request, num_full_blocks_before: tuple[int, ...]
-    ) -> None:
-        """Index sub-blocks for newly cached full blocks since the last call."""
-        blocks = self.coordinator.get_blocks(request.request_id)
-        for gi, block_list, before in zip(
-            self._group_infos, blocks, num_full_blocks_before
-        ):
-            for blk_idx in range(before, len(block_list)):
-                blk = block_list[blk_idx]
-                # Only for newly cached full blocks.
-                # NOTE: For a new request, num_full_blocks_before is zero
-                # because num_computed_tokens is set after scheduling.
-                # So this doesn't tell us which blocks are newly cached.
-                # _on_block_cached uses update() which is idempotent,
-                # so re-processing already-indexed blocks is fine.
-                if blk.block_hash is not None:
-                    self._on_block_cached(request, blk_idx, blk, gi)
-
-    def _on_block_cached(
-        self,
-        request: Request,
-        blk_idx: int,
-        blk: KVCacheBlock,
-        gi: _GroupInfo,
-    ) -> None:
-        """Index a newly cached full block's sub-blocks."""
-        sub_hashes = self._get_or_compute_sub_hashes(request)
-        sbpb = gi.sub_blocks_per_block
-        sub_start = blk_idx * sbpb
-        sub_end = min(sub_start + sbpb, len(sub_hashes))
-        if sub_end <= sub_start:
-            return
-        blk_sub_hashes = sub_hashes[sub_start:sub_end]
-        gi.sub_block_index.update(blk.block_id, blk_sub_hashes)
-
-    def _index_partial_block(self, request: Request, mark_cached: bool) -> None:
-        """Index sub-blocks of the last partial block per group.
-
-        Args:
-            mark_cached: Whether to assign a synthetic ``block_hash`` so the
-                upstream LRU preserves the block.
-        """
-        num_computed_tokens = request.num_computed_tokens
-        sub_hashes = self._get_or_compute_sub_hashes(request)
-        blocks = self.coordinator.get_blocks(request.request_id)
-
-        for gid, gi in enumerate(self._group_infos):
-            remainder = num_computed_tokens % gi.block_size
-            if remainder == 0:
-                continue  # No partial block.
-
-            num_sub_blocks = remainder // self.sub_block_size
-            if num_sub_blocks == 0:
-                continue
-
-            block_list = blocks[gid]
-            last_blk_idx = num_computed_tokens // gi.block_size
-            if last_blk_idx >= len(block_list):
-                continue
-            blk = block_list[last_blk_idx]
-
-            sbpb = gi.sub_blocks_per_block
-            sub_start = last_blk_idx * sbpb
-            sub_end = min(sub_start + num_sub_blocks, len(sub_hashes))
-            if sub_end <= sub_start:
-                continue
-            partial_sub_hashes = sub_hashes[sub_start:sub_end]
-
-            # Index in the group's sub-block index.
-            gi.sub_block_index.update(blk.block_id, partial_sub_hashes)
-
-            if mark_cached:
-                # Give the block a synthetic block_hash so the upstream block pool
-                # keeps it in the LRU cache instead of immediately reusing it.
-                # The actual value doesn't matter as long as it' unique so that it
-                # doesn't collide with any real full-block hash.
-                synthetic_hash = make_block_hash_with_group_id(
-                    BlockHash(
-                        b"partial_block_"
-                        + str(blk.block_id).encode("ascii")
-                        + b"_"
-                        + partial_sub_hashes[-1]
-                    ),
-                    gid,
-                )
-                assert blk.block_hash is None
-                blk.block_hash = synthetic_hash
-                self.block_pool.cached_block_hash_to_block.insert(synthetic_hash, blk)
-
-    def _on_block_evicted(self, block_id: int) -> None:
-        """Called when a block is evicted — remove from index."""
-        for gi in self._group_infos:
-            gi.sub_block_index.pop(block_id)
-
-    def _install_eviction_hook(self) -> None:
-        # Monkey-patch the block pool's eviction method to also clean up the
-        # sub-block index. We can't simply override evict_blocks because we
-        # need to know if eviction actually happened.
-        original_evict = self.block_pool._maybe_evict_cached_block
-
-        def evict_with_index_cleanup(block: KVCacheBlock) -> bool:
-            block_id = block.block_id
-            result = original_evict(block)
-            if result:
-                self._on_block_evicted(block_id)
-            return result
-
-        self.block_pool._maybe_evict_cached_block = evict_with_index_cleanup
