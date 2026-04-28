@@ -365,6 +365,14 @@ class RBLNKVCacheManager(KVCacheManager):
         # taken before allocate_slots, used to narrow the scan range.
         self._pending_indexing: dict[str, tuple[Request, tuple[int, ...]]] = {}
 
+        # External (KV-transfer-loaded) tokens awaiting sub-block indexing.
+        # Loaded full blocks are populated in the upstream block pool but not
+        # in our SubBlockIndex; we push the indexing snapshot back by this
+        # amount so the next ``schedule_sub_block_indexing`` walk includes
+        # them.  Holds the value across the WAITING_FOR_REMOTE_KVS gap for
+        # async loads, since indexing is deferred until the resume step.
+        self._pending_external_tokens: dict[str, int] = {}
+
         # Sub-block-granular KV event queue. We intercept the upstream pool's
         # big-block event emission and publish sub-block events instead.
         self.enable_kv_cache_events = self.block_pool.enable_kv_cache_events
@@ -534,10 +542,21 @@ class RBLNKVCacheManager(KVCacheManager):
             num_encoder_tokens,
         )
 
-        if result is not None and not delay_cache_blocks:
-            # When delay_cache_blocks=True, the caller is responsible for
-            # calling schedule_sub_block_indexing() after cache_blocks().
-            self.schedule_sub_block_indexing(request)
+        if result is not None:
+            if num_external_computed_tokens > 0:
+                # Externally-loaded blocks are populated in the upstream
+                # block pool but not in our SubBlockIndex.  Remember the
+                # load so the next ``schedule_sub_block_indexing`` snapshot
+                # pushes ``before`` back to walk those blocks.  For async
+                # loads, the snapshot happens in a later step (on resume
+                # from WAITING_FOR_REMOTE_KVS); we keep the entry until then.
+                self._pending_external_tokens[request.request_id] = (
+                    num_external_computed_tokens
+                )
+            if not delay_cache_blocks:
+                # When delay_cache_blocks=True, the caller is responsible for
+                # calling schedule_sub_block_indexing() after cache_blocks().
+                self.schedule_sub_block_indexing(request)
 
         return result
 
@@ -548,8 +567,14 @@ class RBLNKVCacheManager(KVCacheManager):
         When ``allocate_slots`` is called with ``delay_cache_blocks=False``,
         this is called automatically.  Otherwise the caller must call it
         """
+        # Subtract any pending KV-transfer-loaded tokens so the snapshot
+        # treats those blocks as not-yet-indexed.  ``pop`` ensures we apply
+        # the back-off once per load (subsequent decode steps keep their
+        # tighter snapshot since loaded blocks are indexed by then).
+        num_external = self._pending_external_tokens.pop(request.request_id, 0)
         num_full_blocks_before = tuple(
-            request.num_computed_tokens // gi.block_size for gi in self._group_infos
+            max(0, request.num_computed_tokens - num_external) // gi.block_size
+            for gi in self._group_infos
         )
         self._pending_indexing[request.request_id] = (
             request,
@@ -599,6 +624,7 @@ class RBLNKVCacheManager(KVCacheManager):
 
         # Clean up request states
         del self._req_sub_hashes[request.request_id]
+        self._pending_external_tokens.pop(request.request_id, None)
         super().free(request)
 
     def reset_prefix_cache(self) -> bool:
@@ -610,6 +636,7 @@ class RBLNKVCacheManager(KVCacheManager):
             for gi in self._group_infos:
                 gi.sub_block_index = SubBlockIndex()
             self._pending_indexing.clear()
+            self._pending_external_tokens.clear()
         return result
 
     def take_events(self) -> list[KVCacheEvent]:

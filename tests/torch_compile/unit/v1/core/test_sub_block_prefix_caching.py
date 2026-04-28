@@ -2103,6 +2103,85 @@ class TestSubBlockWithKVConnector:
         # recorded_computed may have entries from req0 too; check the last.
         assert recorded_computed[-1] == 0  # Block-aligned, no sub-block inflation.
 
+    def test_loaded_blocks_indexed_for_future_sub_block_match(self):
+        """Blocks brought in by a sync KV transfer must be indexed in
+        SubBlockIndex so a later request sharing a sub-block prefix within
+        one of those loaded blocks gets a sub-block hit."""
+        # Connector reports one full block worth of externally-cached tokens.
+        scheduler = self._create_scheduler(matched_tokens=self.BLOCK_SIZE)
+        mgr = scheduler.kv_cache_manager
+        assert isinstance(mgr, RBLNKVCacheManager)
+
+        # req0: connector "loads" its first block. Tokens chosen so no other
+        # request collides locally — only the connector path can populate it.
+        unique_prefix = [500 + i for i in range(self.BLOCK_SIZE)]
+        req0_tail = [600 + i for i in range(self.BLOCK_SIZE)]
+        req0 = _make_request(
+            "0", unique_prefix + req0_tail, self.BLOCK_SIZE, max_tokens=1
+        )
+        req0.kv_transfer_params = {"do_remote_prefill": True}
+        scheduler.add_request(req0)
+        out0 = scheduler.schedule()
+        scheduler.update_from_output(out0, create_runner_output(out0, 0))
+
+        # req1: shares only the first sub-block of req0's loaded prefix and
+        # then diverges. Without the fix, req0's block 0 is not in
+        # SubBlockIndex (it was loaded, not locally cached), so sub-block
+        # match misses. With the fix, the loaded block is indexed and a
+        # 1-sub-block copy op is generated.
+        shared = unique_prefix[: self.SUB_BLOCK_SIZE]
+        divergent = [800 + i for i in range(self.BLOCK_SIZE)]
+        req1 = _make_request("1", shared + divergent, self.BLOCK_SIZE, max_tokens=1)
+        scheduler.add_request(req1)
+        out1 = scheduler.schedule()
+
+        assert len(out1.kv_cache_copy_ops) == 1
+        assert out1.kv_cache_copy_ops[0].num_tokens == self.SUB_BLOCK_SIZE
+
+    def test_loaded_blocks_indexed_after_async_resume(self):
+        """Same as above but the load is async: req0 first goes into
+        WAITING_FOR_REMOTE_KVS, then is promoted on the next step. The
+        loaded blocks must be indexed at resume time so a later request
+        with a shared sub-block prefix gets a sub-block hit."""
+        scheduler = self._create_scheduler(
+            matched_tokens=self.BLOCK_SIZE, is_async=True
+        )
+        mgr = scheduler.kv_cache_manager
+        assert isinstance(mgr, RBLNKVCacheManager)
+
+        unique_prefix = [500 + i for i in range(self.BLOCK_SIZE)]
+        req0_tail = [600 + i for i in range(self.BLOCK_SIZE)]
+        req0 = _make_request(
+            "0", unique_prefix + req0_tail, self.BLOCK_SIZE, max_tokens=1
+        )
+        req0.kv_transfer_params = {"do_remote_prefill": True}
+        scheduler.add_request(req0)
+
+        # Step N: req0 enters WAITING_FOR_REMOTE_KVS; nothing actually
+        # scheduled. _pending_external_tokens should hold the load size.
+        out0 = scheduler.schedule()
+        assert out0.num_scheduled_tokens == {}
+        assert mgr._pending_external_tokens.get("0") == self.BLOCK_SIZE
+
+        # Simulate the connector signaling that the recv is done.
+        scheduler.finished_recving_kv_req_ids.add("0")
+
+        # Step M (resume): req0 is promoted out of WAITING_FOR_REMOTE_KVS
+        # and scheduled normally. Indexing happens via do_pending_indexing.
+        out_resume = scheduler.schedule()
+        scheduler.update_from_output(out_resume, create_runner_output(out_resume, 0))
+        assert "0" not in mgr._pending_external_tokens
+
+        # req1: shares first sub-block with the loaded prefix.
+        shared = unique_prefix[: self.SUB_BLOCK_SIZE]
+        divergent = [800 + i for i in range(self.BLOCK_SIZE)]
+        req1 = _make_request("1", shared + divergent, self.BLOCK_SIZE, max_tokens=1)
+        scheduler.add_request(req1)
+        out1 = scheduler.schedule()
+
+        assert len(out1.kv_cache_copy_ops) == 1
+        assert out1.kv_cache_copy_ops[0].num_tokens == self.SUB_BLOCK_SIZE
+
 
 # ---------------------------------------------------------------------------
 # KV cache events
